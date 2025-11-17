@@ -1,0 +1,18 @@
+# 屏蔽大文件和敏感内容
+models/
+
+
+
+# 屏蔽虚拟环境
+venv/
+.env
+__pycache__/
+*.pyc
+
+# 屏蔽 Git 和 IDE
+.git
+.vscode/
+.idea/
+
+# 屏蔽日志
+*.log
