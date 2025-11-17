@@ -1,0 +1,15 @@
+{
+  "environment": {
+    "python_version": "3.11.9 (tags/v3.11.9:de54cf5, Apr  2 2024, 10:12:12) [MSC v.1938 64 bit (AMD64)]",
+    "os": "Windows-10-10.0.19045-SP0",
+    "device": "cpu"
+  },
+  "hyperparameters": {
+    "chunk_size": 500,
+    "chunk_overlap": 50,
+    "retriever_top_k": 3,
+    "llm_temperature": 0.0,
+    "embedding_model": "damo/nlp_corom_sentence-embedding_english-base",
+    "llm_model": "qwen2.5vl:7b"
+  }
+}

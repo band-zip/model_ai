@@ -1,0 +1,31 @@
+[
+  {
+    "id": "q001",
+    "answer": "学生证补办需要携带身份证到行政楼101办理，工本费为10元。",
+    "entities": [
+      {
+        "text": "身份证",
+        "type": "FIELD"
+      },
+      {
+        "text": "行政楼101",
+        "type": "FIELD"
+      }
+    ],
+    "memory_write": {
+      "facts": [
+        "用户=老师"
+      ],
+      "ttl_rounds": 3
+    },
+    "citations": [
+      {
+        "doc_id": "kb_000",
+        "span": [
+          0,
+          107
+        ]
+      }
+    ]
+  }
+]
