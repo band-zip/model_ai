@@ -1,18 +1,20 @@
-# 屏蔽大文件和敏感内容
-models/
+# 递归忽略所有 models 目录（无论在哪个层级）
+**/models/
+**/outputs/
+**/venv/
+**/__pycache__/
 
-
-
-# 屏蔽虚拟环境
-venv/
+# 忽略特定文件
 .env
-__pycache__/
 *.pyc
+*.log
 
-# 屏蔽 Git 和 IDE
+# 忽略 Git 和 IDE
 .git
+.gitignore
 .vscode/
 .idea/
 
-# 屏蔽日志
-*.log
+# 忽略临时文件
+Thumbs.db
+.DS_Store
