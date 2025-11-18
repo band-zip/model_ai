@@ -51,6 +51,7 @@ for i, doc in enumerate(splits):
 
 
 # 3. 下载 embedding 模型
+os.makedirs(embeddings_cache, exist_ok=True)
 print("检查并下载 embedding 模型...")
 model_dir = snapshot_download(
     'damo/nlp_corom_sentence-embedding_english-base',
