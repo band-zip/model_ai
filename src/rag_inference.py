@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from typing import List
 from modelscope.hub.snapshot_download import snapshot_download
 from pathlib import Path
+from memory.qa_memory import SchoolQAMemory
 import json
 
 import os
@@ -31,6 +32,7 @@ class RAGResponse(BaseModel):
     memory_write: MemoryWrite
 
 
+
 def set_seed(seed=42):
     random.seed(seed)
     np.random.seed(seed)
@@ -46,7 +48,7 @@ set_seed(42)  # 固定种子
 base_dir = Path(__file__).resolve().parent.parent
 embeddings_cache = base_dir / "models/embeddings"
 chroma_path = base_dir / "models/chroma_db"
-output_path = base_dir / "outputs" / "submission_task1.json"
+output_path = base_dir / "outputs"
 
 # 1. 确保 embedding 模型已下载
 if not (embeddings_cache / "damo/nlp_corom_sentence-embedding_english-base").exists():
@@ -78,8 +80,7 @@ retriever = vectorstore.as_retriever()
 # 4. 初始化 LLM
 llm = OllamaLLM(model="qwen2.5vl:7b", temperature=0)
 
-
-
+# 5. 定义输出解析器和提示模板
 parser = JsonOutputParser(pydantic_object=RAGResponse)
 format_instructions = parser.get_format_instructions()
 
@@ -128,38 +129,109 @@ rag_chain = (
 
 # 7. 执行问答（可替换为批量问题或 API）
 if __name__ == "__main__":
-    question = "我是老师，我不知道学生证如何补办"
+    memory = SchoolQAMemory()  # 创建记忆对象
+    print("🎓 校园问答系统启动（记忆最近3轮 + 用户状态）")
     
-    # 获取检索文档
-    retrieved_docs = retriever.invoke(question)
+    question_id_counter = 2302
     
-    # 调用 RAG 链
-    try:
-        result = rag_chain.invoke(question) 
+    while True:
+        user_input = input("\n学生/老师/行政人员: ").strip()
+        if not user_input or user_input.lower() in ["quit", "exit"]:
+            break
+
+        # === 1. 构建带记忆的问题 ===
+        facts_str = memory.get_facts_str()
+        chat_history_str = memory.get_chat_history_str()
         
-        if not result.get("id"):
-            result["id"] = "q001"
+        # 将记忆信息拼接到问题前（作为隐式上下文）
+        enriched_question = user_input
+        if facts_str or chat_history_str:
+            context_prefix = "\n".join(filter(None, [facts_str, chat_history_str]))
+            enriched_question = f"[上下文]\n{context_prefix}\n\n[当前问题]\n{user_input}"
+
+        # === 2. 调用 RAG 链 ===
+        try:
+            result = rag_chain.invoke(enriched_question)
+            if not result.get("id"):
+                result["id"] = f"q{question_id_counter:03d}"
+        except Exception as e:
+            print(f"⚠️ 模型解析失败: {e}")
+            result = {
+                "id": f"q{question_id_counter:03d}",
+                "answer": "抱歉，我暂时无法回答这个问题。",
+                "entities": [],
+                "memory_write": {"facts": [], "ttl_rounds": 3}
+            }
+
+        # === 3. 处理引用 ===
+        retrieved_docs = retriever.invoke(user_input)  # 注意：用原始问题检索
+        citations = []
+        for doc in retrieved_docs:
+            start = doc.metadata.get("start_index", 0)
+            end = start + len(doc.page_content)
+            doc_id = doc.metadata.get("doc_id", "unknown")
+            citations.append({"doc_id": doc_id, "span": [start, end]})
+        result["citations"] = citations
+
+        # === 4. 更新记忆 ===
+        memory.add_human_message(user_input)
+        memory.add_ai_message(result["answer"])
+        
+        # 更新用户事实（关键！）
+        facts = result.get("memory_write", {}).get("facts", [])
+        if facts:
+            memory.update_facts(facts)
+
+        # === 5. 输出结果 ===
+        print(f"\n🤖 回答: {result['answer']}")
+        if facts:
+            print(f"🧠 推理状态: {', '.join(facts)}")
+
+        # 可选：保存每轮结果（用于调试）
+        output_file = output_path / f"round_{question_id_counter}.json"
+        with open(output_file, "w", encoding="utf-8") as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+
+        question_id_counter += 1
+
+    # 最终保存完整对话（可选）
+    memory.save_to_file(output_path / "final_memory.json")
+    print(f"\n✅ 对话记忆已保存")
+
+
+
+    # question = "我是老师，我不知道学生证如何补办"
+    
+    # # 获取检索文档
+    # retrieved_docs = retriever.invoke(question)
+    
+    # # 调用 RAG 链
+    # try:
+    #     result = rag_chain.invoke(question) 
+        
+    #     if not result.get("id"):
+    #         result["id"] = "q001"
             
-    except Exception as e:
-        print(f"解析失败: {e}")
-        result = {
-            "id": "q001",
-            "answer": "模型无法生成合规回答。",
-            "entities": [],
-            "memory_write": {"facts": ["用户=学生"], "ttl_rounds": 3}
-        }
+    # except Exception as e:
+    #     print(f"解析失败: {e}")
+    #     result = {
+    #         "id": "q001",
+    #         "answer": "模型无法生成合规回答。",
+    #         "entities": [],
+    #         "memory_write": {"facts": ["用户=学生"], "ttl_rounds": 3}
+    #     }
 
-    citations = []
-    for doc in retrieved_docs:
-        start = doc.metadata.get("start_index", 0)
-        end = start + len(doc.page_content)
-        doc_id = doc.metadata.get("doc_id", "unknown")
-        citations.append({"doc_id": doc_id, "span": [start, end]})
-    result["citations"] = citations
+    # citations = []
+    # for doc in retrieved_docs:
+    #     start = doc.metadata.get("start_index", 0)
+    #     end = start + len(doc.page_content)
+    #     doc_id = doc.metadata.get("doc_id", "unknown")
+    #     citations.append({"doc_id": doc_id, "span": [start, end]})
+    # result["citations"] = citations
 
-    # 保存结果
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump([result], f, ensure_ascii=False, indent=2)
+    # # 保存结果
+    # output_path.parent.mkdir(parents=True, exist_ok=True)
+    # with open(output_path, "w", encoding="utf-8") as f:
+    #     json.dump([result], f, ensure_ascii=False, indent=2)
 
-    print(f"已成功生成提交文件: {output_path}")
+    # print(f"已成功生成提交文件: {output_path}")

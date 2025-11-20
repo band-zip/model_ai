@@ -40,15 +40,11 @@ text_splitter = RecursiveCharacterTextSplitter(
     add_start_index=True,
 )
 
-
-
 splits = text_splitter.split_documents(docs)
 
 for i, doc in enumerate(splits):
     doc.metadata.clear()  # ← 清除可能残留的旧 metadata
     doc.metadata["doc_id"] = f"kb_{i:03d}"
-
-
 
 # 3. 下载 embedding 模型
 os.makedirs(embeddings_cache, exist_ok=True)
