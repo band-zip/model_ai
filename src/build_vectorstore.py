@@ -46,7 +46,6 @@ splits = text_splitter.split_documents(docs)
 
 for i, doc in enumerate(splits):
     doc.metadata.clear()  # ← 清除可能残留的旧 metadata
-   
     doc.metadata["doc_id"] = f"kb_{i:03d}"
     start_idx = full_text.find(doc.page_content)
     doc.metadata["start_idx"] = start_idx if start_idx != -1 else 0
@@ -57,9 +56,14 @@ os.makedirs(embeddings_cache, exist_ok=True)
 print("检查并下载 embedding 模型...")
 os.environ["HF_HOME"] = str(embeddings_cache)
 
+model_dir = snapshot_download(
+    'damo/nlp_gte_sentence-embedding_chinese-base',
+    cache_dir=str(embeddings_cache)
+)
+
 embedding = HuggingFaceEmbeddings(
-    model_name="BAAI/bge-large-zh-v1.5", 
-    model_kwargs={"device": "cpu"},     
+    model_name=str(model_dir),
+    model_kwargs={"device": "cpu"},
     encode_kwargs={"normalize_embeddings": True}
 )
 
