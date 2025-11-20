@@ -51,16 +51,16 @@ chroma_path = base_dir / "models/chroma_db"
 output_path = base_dir / "outputs"
 
 # 1. 确保 embedding 模型已下载
-if not (embeddings_cache / "damo/nlp_corom_sentence-embedding_english-base").exists():
+if not (embeddings_cache / "damo/nlp_gte_sentence-embedding_chinese-base").exists():
     print("首次运行，正在下载 embedding 模型...")
     snapshot_download(
-        'damo/nlp_corom_sentence-embedding_english-base',
+        'nlp_gte_sentence-embedding_chinese-base',
         revision='v1.0.0',
         cache_dir=str(embeddings_cache)
     )
 
 # 2. 加载 embedding（从本地）
-model_dir = embeddings_cache / "damo/nlp_corom_sentence-embedding_english-base"
+model_dir = embeddings_cache / "damo/nlp_gte_sentence-embedding_chinese-base"
 embedding = HuggingFaceEmbeddings(
     model_name=str(model_dir),
     encode_kwargs={'normalize_embeddings': True}
@@ -85,7 +85,7 @@ parser = JsonOutputParser(pydantic_object=RAGResponse)
 format_instructions = parser.get_format_instructions()
 
 system_prompt = """你是一个教务处智能助理，具备以下能力：
-1. **严格依据上下文回答问题**，不编造。
+1. **仅当上下文包含明确相关信息时才回答**；否则必须回答：“抱歉，该问题不在我的知识范围内，请咨询相关部门。”
 2. **主动推理用户身份和状态**，例如：是否为学生(教师/学生/行政)、年级、专业、当前需求等。
 3. 将推理结果写入 memory_write.facts，格式如："用户=学生"、"用户年级=大二"。（用户身份请推理出来，而其他信息不知道则不写）
 4. 即使问题简单，也要尝试推断隐含身份信息。

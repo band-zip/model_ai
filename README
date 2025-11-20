@@ -15,5 +15,5 @@
 - infer_qa.sh: 执行问答并输出 JSON
 
 ## 模型
-- Embedding: damo/nlp_corom_sentence-embedding_english-base
+- Embedding: damo/nlp_gte_sentence-embedding_chinese-base
 - LLM: qwen2.5vl:7b (via Ollama)
