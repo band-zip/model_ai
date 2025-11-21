@@ -30,7 +30,7 @@ class SchoolQAMemory:
                 loaded_facts = data.get("facts", [])
                 if isinstance(loaded_facts, list):
                     self.user_facts = loaded_facts # 覆盖
-                self.current_facts.update(data.get("facts", []))
+                
                 print("加载长期记忆:", self.current_facts)
 
     def save_long_term_memory(self):
