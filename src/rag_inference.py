@@ -2,7 +2,6 @@ from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_ollama import OllamaLLM
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
 from langchain_core.runnables import RunnablePassthrough
 from langchain_core.output_parsers import JsonOutputParser
 from pydantic import BaseModel, Field
@@ -32,7 +31,6 @@ class RAGResponse(BaseModel):
     memory_write: MemoryWrite
 
 
-
 def set_seed(seed=42):
     random.seed(seed)
     np.random.seed(seed)
@@ -41,7 +39,7 @@ def set_seed(seed=42):
         torch.cuda.manual_seed_all(seed)
     os.environ["PYTHONHASHSEED"] = str(seed)
 
-set_seed(42)  # 固定种子
+set_seed(42)  # 固定随机种子
 
 
 # === 配置路径 ===
@@ -59,10 +57,11 @@ if not (embeddings_cache / "damo/nlp_gte_sentence-embedding_chinese-base").exist
         cache_dir=str(embeddings_cache)
     )
 
-# 2. 加载 embedding（从本地）
+# 2. 加载 embedding
 model_dir = embeddings_cache / "damo/nlp_gte_sentence-embedding_chinese-base"
 embedding = HuggingFaceEmbeddings(
     model_name=str(model_dir),
+    model_kwargs={'device': 'cuda' if torch.cuda.is_available() else 'cpu'},
     encode_kwargs={'normalize_embeddings': True}
 )
 
@@ -127,10 +126,11 @@ rag_chain = (
     | parser
 )
 
-# 7. 执行问答（可替换为批量问题或 API）
+
 if __name__ == "__main__":
-    memory = SchoolQAMemory()  # 创建记忆对象
-    print("🎓 校园问答系统启动（记忆最近3轮 + 用户状态）")
+    user_id = "230200401"
+    memory = SchoolQAMemory(user_id=user_id)  # 创建记忆对象
+    print("校园问答系统启动（记忆最近3轮）")
     
     question_id_counter = 1
     total_result = {}
@@ -156,7 +156,7 @@ if __name__ == "__main__":
             if not result.get("id"):
                 result["id"] = f"q{question_id_counter:03d}"
         except Exception as e:
-            print(f"⚠️ 模型解析失败: {e}")
+            print(f"模型解析失败: {e}")
             result = {
                 "id": f"q{question_id_counter:03d}",
                 "answer": "抱歉，我暂时无法回答这个问题。",
@@ -164,8 +164,8 @@ if __name__ == "__main__":
                 "memory_write": {"facts": [], "ttl_rounds": 3}
             }
 
-        # === 3. 处理引用 ===
-        retrieved_docs = retriever.invoke(user_input)  # 注意：用原始问题检索
+        # === 3. 处理 citations ===
+        retrieved_docs = retriever.invoke(user_input)
         citations = []
         for doc in retrieved_docs:
             start = doc.metadata.get("start_index", 0)
@@ -184,18 +184,18 @@ if __name__ == "__main__":
             memory.update_facts(facts)
 
         # === 5. 输出结果 ===
-        print(f"\n🤖 回答: {result['answer']}")
+        print(f"\n回答: {result['answer']}")
         if facts:
-            print(f"🧠 推理状态: {', '.join(facts)}")
+            print(f"推理状态: {', '.join(facts)}")
 
         if retrieved_docs:
-            print("📄 引用文档:")
+            print("引用文档:")
             for i, doc in enumerate(retrieved_docs, 1):
                 doc_id = doc.metadata.get("doc_id", "unknown")
                 content_preview = doc.page_content[:100].replace('\n', ' ')  # 截断预览
                 print(f"[{i}] (doc_id={doc_id})\n   “{content_preview}...”")
         else:
-            print("📄 未检索到相关文档。")
+            print("未检索到相关文档。")
 
         total_result[result["id"]] = result
         
