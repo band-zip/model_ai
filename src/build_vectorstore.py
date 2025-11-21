@@ -31,16 +31,32 @@ embeddings_cache = base_dir / "models/embeddings"
 chroma_path = base_dir / "models/chroma_db"
 
 # 1. 加载文档
+# 替换原来的 metadata 加载部分
+# === 替换从 "正在加载原始文档..." 开始到 metadata_dict 构建完成的部分 ===
 print("正在加载原始文档...")
 metadata_dict = {}
-meta_json = data_dir / "dataset.json"
+meta_json = data_dir / "dataset.jsonl"
+
 if meta_json.exists():
     with open(meta_json, "r", encoding="utf-8") as f:
-        raw_meta = json.load(f)
-        metadata_dict = {str(k): v for k, v in raw_meta.items()}
-    print(f"✅ 加载元数据: {len(metadata_dict)} 条")
+        for line_num, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+                doc_id = str(record.get("id", f"line_{line_num}"))
+                meta = {
+                    "title": record.get("title", ""),
+                    "source_path": record.get("source_path", "")
+                }
+                metadata_dict[doc_id] = meta
+            except json.JSONDecodeError as e:
+                print(f"第 {line_num} 行 JSON 解析失败: {e}")
+                continue
+    print(f"加载元数据: {len(metadata_dict)} 条")
 else:
-    print("⚠️ 未找到 metadata.json，仅使用文件名作为 doc_id")
+    print("未找到 dataset.jsonl，仅使用文件名作为 doc_id")
 
 
 # === 2. 加载所有 .txt 文档 ===
