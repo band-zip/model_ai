@@ -78,7 +78,7 @@ vectorstore = Chroma(
 retriever = vectorstore.as_retriever()
 
 # 4. 初始化 LLM
-llm = OllamaLLM(model="qwen2.5vl:7b", temperature=0)
+llm = OllamaLLM(model="qwen3-vl:8b", temperature=0)
 
 # 5. 定义输出解析器和提示模板
 parser = JsonOutputParser(pydantic_object=RAGResponse)
