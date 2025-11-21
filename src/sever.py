@@ -29,16 +29,16 @@ embeddings_cache = base_dir / "models/embeddings"
 chroma_path = base_dir / "models/chroma_db"
 
 # 1. 确保 embedding 模型已下载
-if not (embeddings_cache / "damo/nlp_corom_sentence-embedding_english-base").exists():
+if not (embeddings_cache / "damo/nlp_gte_sentence-embedding_chinese-base").exists():
     print("首次运行，正在下载 embedding 模型...")
     snapshot_download(
-        'damo/nlp_corom_sentence-embedding_english-base',
+        'damo/nlp_gte_sentence-embedding_chinese-base',
         revision='v1.0.0',
         cache_dir=str(embeddings_cache)
     )
 
 # 2. 加载 embedding（从本地）
-model_dir = embeddings_cache / "damo/nlp_corom_sentence-embedding_english-base"
+model_dir = embeddings_cache / "damo/nlp_gte_sentence-embedding_chinese-base"
 embedding = HuggingFaceEmbeddings(
     model_name=str(model_dir),
     encode_kwargs={'normalize_embeddings': True}

@@ -16,4 +16,4 @@
 
 ## 模型
 - Embedding: damo/nlp_gte_sentence-embedding_chinese-base
-- LLM: qwen2.5vl:7b (via Ollama)
+- LLM: qwen3-vl:8b (via Ollama)
