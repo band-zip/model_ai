@@ -31,8 +31,6 @@ embeddings_cache = base_dir / "models/embeddings"
 chroma_path = base_dir / "models/chroma_db"
 
 # 1. 加载文档
-# 替换原来的 metadata 加载部分
-# === 替换从 "正在加载原始文档..." 开始到 metadata_dict 构建完成的部分 ===
 print("正在加载原始文档...")
 metadata_dict = {}
 meta_json = data_dir / "dataset.jsonl"
@@ -124,7 +122,7 @@ vectorstore = Chroma.from_documents(
     documents=documents,
     embedding=embedding,
     persist_directory=str(chroma_path),
-    collection_name="kb_guide"  # 自定义集合名
+    collection_name="kb_guide"  # 集合名
 )
 
 print("向量库构建完成！")

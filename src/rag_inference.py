@@ -61,17 +61,6 @@ if not model_save_path.exists():
         cache_dir=str(embeddings_cache)
     )
 
-# if not (embeddings_cache / "damo/nlp_corom_sentence-embedding_english-base").exists():
-#     print("首次运行，正在下载 embedding 模型...")
-#     snapshot_download(
-#         'nlp_gte_sentence-embedding_chinese-base',
-#         revision='v1.0.0',
-#         cache_dir=str(embeddings_cache)
-#     )
-
-# 2. 加载 embedding
-
-
 embedding = ModelScopeEmbeddings(model_id=str(model_save_path))
 
 
@@ -82,7 +71,8 @@ if not (chroma_path / "chroma.sqlite3").exists():
 
 vectorstore = Chroma(
     persist_directory=str(chroma_path),
-    embedding_function=embedding
+    embedding_function=embedding,
+    collection_name="kb_guide"
 )
 retriever = vectorstore.as_retriever()
 
@@ -93,14 +83,21 @@ llm = OllamaLLM(model="qwen2.5vl:7b", temperature=0)
 parser = JsonOutputParser(pydantic_object=RAGResponse)
 format_instructions = parser.get_format_instructions()
 
-system_prompt = """你是一个教务处智能助理，具备以下能力 ：
-1. **仅当上下文包含明确相关信息时才回答**；否则必须回答：“抱歉，该问题不在我的知识范围内，请咨询相关部门。”
-2. **主动推理用户身份和状态**，例如：是否为学生(教师/学生/行政)、年级、专业、当前需求等。
-3. 将推理结果写入 memory_write.facts，格式如："用户=学生"、"用户年级=大二"。（用户身份请推理出来，而其他信息不知道则不写）
-4. 即使问题简单，也要尝试推断隐含身份信息。
 
-注意：不要在 answer 中重复 facts 内容，只在 memory_write 中记录。"""
+system_prompt = """你是一个教务处智能助理，请严格按以下规则回答：
 
+1.  **只要上下文包含与问题相关的流程、步骤、规定或指引，就应整合信息并回答**；
+   仅当完全无关或内容为空时，才回答：“抱歉，该问题不在我的知识范围内，请咨询相关部门。”
+2. **推理用户身份时，必须选择最可能的单一身份**（学生 / 教师 / 行政），禁止列出多个。例如：
+   - 提问“如何申请食堂活动”“怎么选修课” → 默认为“学生”；
+   - 提问“如何审批学生活动” → 可能为“行政”；
+   - 无法确定用户身份时，要引导用户输入身份。
+3. **回答必须结构清晰**：
+   - 流程类问题用“### 一、申请流程” + 分步骤；
+   - 规定类内容用“### 二、使用须知” + 分条目；
+   - 明确区分条件分支（如“若涉及校外人员...”）。
+4. 不要在 answer 中重复 facts 内容。
+"""
 # 5. 定义提示模板
 prompt_template = """
 上下文:
@@ -121,13 +118,28 @@ prompt = prompt.partial(format_instructions=format_instructions)
 def format_docs(docs):
     formatted = []
     for doc in docs:
+        content = doc.page_content.strip()
+        title = doc.metadata.get("title", "")
         doc_id = doc.metadata.get("doc_id", "unknown")
         start = doc.metadata.get("start_index", 0)
-        end = start + len(doc.page_content)
+        end = start + len(content)
 
-        block = f"[引用：doc_id={doc_id} span=[{start},{end}]]\n{doc.page_content}\n"
+        # 判断文档类型
+        if "流程" in title or "步骤" in content[:60]:
+            doc_type = "[流程说明]"
+        elif "须知" in title or "规定" in title or "要点" in content[:60] or "严禁" in content[:60]:
+            doc_type = "[管理规定]"
+        else:
+            doc_type = "[相关信息]"
+
+        block = (
+            f"[引用：doc_id={doc_id} span=[{start},{end}]]\n"
+            f"{doc_type}\n"
+            f"{content}"
+        )
         formatted.append(block)
     return "\n\n".join(formatted)
+
 
 rag_chain = (
     {"context": retriever | format_docs, "question": RunnablePassthrough()}
@@ -151,14 +163,13 @@ if __name__ == "__main__":
             break
 
         # === 1. 构建带记忆的问题 ===
-        facts_str = memory.get_facts_str()
-        chat_history_str = memory.get_chat_history_str()
+        facts_str = memory.get_facts_str().strip()
+      
         
         # 将记忆信息拼接到问题前面
         enriched_question = user_input
-        if facts_str or chat_history_str:
-            context_prefix = "\n".join(filter(None, [facts_str, chat_history_str]))
-            enriched_question = f"[上下文]\n{context_prefix}\n\n[当前问题]\n{user_input}"
+        if facts_str:
+            enriched_question = f"[用户信息]\n{facts_str}\n\n[当前问题]\n{user_input}"
 
         # === 2. 调用 RAG 链 ===
         try:
@@ -175,7 +186,28 @@ if __name__ == "__main__":
             }
 
         # === 3. 处理 citations ===
-        retrieved_docs = retriever.invoke(user_input)
+        # retrieved_docs = retriever.invoke(user_input)
+        
+        # === 替换 retriever 调用部分 ===
+        print(f"\n🔍【DEBUG】正在用 query 检索: '{user_input}'")
+
+        # 使用底层 vectorstore 直接搜索，避免 retriever 过滤
+        retrieved_docs_with_score = vectorstore.similarity_search_with_relevance_scores(
+            user_input, k=5
+        )
+
+        print(f"✅ 检索到 {len(retrieved_docs_with_score)} 个候选文档:")
+        for i, (doc, score) in enumerate(retrieved_docs_with_score):
+            title = doc.metadata.get("title", "N/A")
+            preview = doc.page_content[:60].replace('\n', ' ')
+            print(f"  [{i+1}] 相似度: {score:.4f} | 标题: {title}")
+            print(f"       预览: {preview}...")
+
+        # 只保留 score > 0.3 的（GTE 模型通常 0.5+ 较可靠，但先放宽）
+        retrieved_docs = [doc for doc, score in retrieved_docs_with_score if score > 0.2]
+
+        if not retrieved_docs:
+            print("⚠️ 无足够相似的文档（阈值>0.2）")
         citations = []
         for doc in retrieved_docs:
             start = doc.metadata.get("start_index", 0)
@@ -190,8 +222,9 @@ if __name__ == "__main__":
         
         # 更新用户事实
         facts = result.get("memory_write", {}).get("facts", [])
-        if facts:
-            memory.update_facts(facts)
+        clean_facts = [f for f in facts if f.startswith("用户")] # 只保留 用户=xxxx
+        if clean_facts:
+            memory.update_facts(clean_facts)
 
         # === 5. 输出结果 ===
         print(f"\n回答: {result['answer']}")
