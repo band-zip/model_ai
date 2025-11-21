@@ -1,15 +1,17 @@
 from langchain_community.document_loaders import TextLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_chroma import Chroma
-from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_core.documents import Document
+# from langchain_huggingface import HuggingFaceEmbeddings
 from modelscope.hub.snapshot_download import snapshot_download
 from pathlib import Path
+from langchain_community.embeddings import ModelScopeEmbeddings
 
 import os
 import random
 import numpy as np
 import torch
-import re
+import json
 
 def set_seed(seed=42):
     random.seed(seed)
@@ -24,57 +26,89 @@ set_seed(42)  # 固定种子
 
 # === 配置路径 ===
 base_dir = Path(__file__).resolve().parent.parent
-original_file = base_dir / "data/guidelines.txt"
+data_dir = base_dir / "data" / "basedata"
 embeddings_cache = base_dir / "models/embeddings"
 chroma_path = base_dir / "models/chroma_db"
 
 # 1. 加载文档
 print("正在加载原始文档...")
-loader = TextLoader(original_file, encoding="utf-8")
-docs = loader.load()
-full_text = docs[0].page_content
+metadata_dict = {}
+meta_json = data_dir / "dataset.json"
+if meta_json.exists():
+    with open(meta_json, "r", encoding="utf-8") as f:
+        raw_meta = json.load(f)
+        metadata_dict = {str(k): v for k, v in raw_meta.items()}
+    print(f"✅ 加载元数据: {len(metadata_dict)} 条")
+else:
+    print("⚠️ 未找到 metadata.json，仅使用文件名作为 doc_id")
 
-# 2. 分块
-print("正在分块...")
-text_splitter = RecursiveCharacterTextSplitter(
-    chunk_size=500, 
-    chunk_overlap=50,
-    length_function=len,
+
+# === 2. 加载所有 .txt 文档 ===
+documents = []
+txt_files = sorted(
+    data_dir.glob("*.txt"),
+    key=lambda x: int(x.stem) if x.stem.isdigit() else 999999
 )
 
-splits = text_splitter.split_documents(docs)
+for txt_file in txt_files:
+    doc_id = txt_file.stem
+    if not doc_id.isdigit():
+        continue  # 跳过非数字命名文件
 
-for i, doc in enumerate(splits):
-    doc.metadata.clear()  # ← 清除可能残留的旧 metadata
-    doc.metadata["doc_id"] = f"kb_{i:03d}"
-    start_idx = full_text.find(doc.page_content)
-    doc.metadata["start_idx"] = start_idx if start_idx != -1 else 0
-print(f"共分块数: {len(splits)}")
+    try:
+        content = txt_file.read_text(encoding="utf-8").strip()
+        if not content:
+            continue
+    except Exception as e:
+        print(f"读取失败 {txt_file}: {e}")
+        continue
+
+    # 构建 metadata
+    metadata = {"doc_id": doc_id}  # 必含 doc_id
+
+    # 合并 JSON 元数据（如果存在）
+    if doc_id in metadata_dict:
+        meta = metadata_dict[doc_id]
+        for k, v in meta.items():
+            if isinstance(v, (str, int, float, bool)):
+                metadata[k] = v
+            else:
+                metadata[k] = str(v)  # 转为字符串，兼容 Chroma
+
+    # 创建 Document
+    doc = Document(page_content=content, metadata=metadata)
+    documents.append(doc)
+
+print(f"共加载 {len(documents)} 份文档")
 
 # 3. 下载 embedding 模型
 os.makedirs(embeddings_cache, exist_ok=True)
 print("检查并下载 embedding 模型...")
-os.environ["HF_HOME"] = str(embeddings_cache)
+model_id = "damo/nlp_gte_sentence-embedding_chinese-base"
+model_local_path = embeddings_cache / "damo" / "nlp_gte_sentence-embedding_chinese-base"
 
-model_dir = snapshot_download(
-    'damo/nlp_gte_sentence-embedding_chinese-base',
-    cache_dir=str(embeddings_cache)
-)
+if not model_local_path.exists():
+    model_dir = snapshot_download(
+        model_id,
+        revision="v1.0.0",
+        cache_dir=str(embeddings_cache)
+    )
+else:
+    model_dir = str(model_local_path)
 
-embedding = HuggingFaceEmbeddings(
-    model_name=str(model_dir),
-    model_kwargs={"device": "cpu"},
-    encode_kwargs={"normalize_embeddings": True}
-)
+# 初始化
+embedding = ModelScopeEmbeddings(model_id=model_dir)
 
 
 # 5. 构建并持久化向量库
 print(f"正在创建向量库并保存到: {chroma_path}")
 os.makedirs(chroma_path, exist_ok=True)
+
 vectorstore = Chroma.from_documents(
-    documents=splits,
+    documents=documents,
     embedding=embedding,
-    persist_directory=str(chroma_path)
+    persist_directory=str(chroma_path),
+    collection_name="kb_guide"  # 自定义集合名
 )
 
 print("向量库构建完成！")

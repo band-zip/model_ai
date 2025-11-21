@@ -1,28 +1,40 @@
 {
   "q001": {
     "id": "q001",
-    "answer": "您需要携带身份证到行政楼101办理学生证补办，工本费10元。",
+    "answer": "申请食堂内举办活动，请联系校务处或学生事务办公室，具体流程可咨询相关部门工作人员。",
     "entities": [
       {
-        "text": "身份证",
+        "text": "食堂",
+        "type": "FIELD"
+      },
+      {
+        "text": "活动",
         "type": "FIELD"
       }
     ],
     "memory_write": {
       "facts": [
-        "用户=学生",
-        "用户年级=大三"
+        "用户=学生"
       ],
       "ttl_rounds": 3
     },
-    "citations": [
+    "citations": []
+  },
+  "q002": {
+    "id": "q002",
+    "answer": "3+2招生报考的流程通常包括报名、资格审查、面试、体检等环节。具体流程可咨询相关部门工作人员。",
+    "entities": [
       {
-        "doc id": "kb_000",
-        "span": [
-          0,
-          107
-        ]
+        "text": "3+2招生报考",
+        "type": "FIELD"
       }
-    ]
+    ],
+    "memory_write": {
+      "facts": [
+        "用户=学生"
+      ],
+      "ttl_rounds": 3
+    },
+    "citations": []
   }
 }

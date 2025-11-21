@@ -1,5 +1,6 @@
 from langchain_chroma import Chroma
-from langchain_huggingface import HuggingFaceEmbeddings
+# from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_community.embeddings import ModelScopeEmbeddings
 from langchain_ollama import OllamaLLM
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnablePassthrough
@@ -15,7 +16,8 @@ import os
 import random
 import numpy as np
 import torch
-
+base_dir = Path(__file__).resolve().parent.parent
+embeddings_cache = base_dir / "models/embeddings"
 class Entity(BaseModel):
     text: str = Field(description="提取的关键字段，如'身份证'、'学号'")
     type: str = Field(default="FIELD", description="实体类型")
@@ -47,23 +49,31 @@ base_dir = Path(__file__).resolve().parent.parent
 embeddings_cache = base_dir / "models/embeddings"
 chroma_path = base_dir / "models/chroma_db"
 output_path = base_dir / "outputs"
+chinese_model_id = "damo/nlp_gte_sentence-embedding_chinese-base"
+model_save_path = embeddings_cache / "damo" / "nlp_gte_sentence-embedding_chinese-base"
 
 # 1. 确保 embedding 模型已下载
-if not (embeddings_cache / "damo/nlp_gte_sentence-embedding_chinese-base").exists():
-    print("首次运行，正在下载 embedding 模型...")
+if not model_save_path.exists():
+    print("正在下载中文 embedding 模型...")
     snapshot_download(
-        'nlp_gte_sentence-embedding_chinese-base',
-        revision='v1.0.0',
+        chinese_model_id,
+        revision="v1.0.0",
         cache_dir=str(embeddings_cache)
     )
 
+# if not (embeddings_cache / "damo/nlp_corom_sentence-embedding_english-base").exists():
+#     print("首次运行，正在下载 embedding 模型...")
+#     snapshot_download(
+#         'nlp_gte_sentence-embedding_chinese-base',
+#         revision='v1.0.0',
+#         cache_dir=str(embeddings_cache)
+#     )
+
 # 2. 加载 embedding
-model_dir = embeddings_cache / "damo/nlp_gte_sentence-embedding_chinese-base"
-embedding = HuggingFaceEmbeddings(
-    model_name=str(model_dir),
-    model_kwargs={'device': 'cuda' if torch.cuda.is_available() else 'cpu'},
-    encode_kwargs={'normalize_embeddings': True}
-)
+
+
+embedding = ModelScopeEmbeddings(model_id=str(model_save_path))
+
 
 # 3. 加载已存在的向量库
 print("正在加载向量库...")
@@ -77,13 +87,13 @@ vectorstore = Chroma(
 retriever = vectorstore.as_retriever()
 
 # 4. 初始化 LLM
-llm = OllamaLLM(model="qwen3-vl:8b", temperature=0)
+llm = OllamaLLM(model="qwen2.5vl:7b", temperature=0)
 
 # 5. 定义输出解析器和提示模板
 parser = JsonOutputParser(pydantic_object=RAGResponse)
 format_instructions = parser.get_format_instructions()
 
-system_prompt = """你是一个教务处智能助理，具备以下能力：
+system_prompt = """你是一个教务处智能助理，具备以下能力 ：
 1. **仅当上下文包含明确相关信息时才回答**；否则必须回答：“抱歉，该问题不在我的知识范围内，请咨询相关部门。”
 2. **主动推理用户身份和状态**，例如：是否为学生(教师/学生/行政)、年级、专业、当前需求等。
 3. 将推理结果写入 memory_write.facts，格式如："用户=学生"、"用户年级=大二"。（用户身份请推理出来，而其他信息不知道则不写）
