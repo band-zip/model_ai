@@ -5,7 +5,7 @@ from langchain_core.documents import Document
 from modelscope.hub.snapshot_download import snapshot_download
 from pathlib import Path
 from langchain_community.embeddings import ModelScopeEmbeddings
-import os, random, numpy as np, torch, json, sys
+import os, random, numpy as np, torch, json, sys, argparse
 
 
 def set_seed(seed=42):
@@ -18,10 +18,17 @@ def set_seed(seed=42):
 
 set_seed(42)  # 固定种子
 
-
+parser = argparse.ArgumentParser(description='校园问答系统')
+parser.add_argument('--root-dir', type=str, help='项目根目录路径')
+args = parser.parse_args()
 # 配置路径
-current_script_path = Path(__file__).resolve()
-project_root = current_script_path.parent.parent
+if args.root_dir:
+    project_root = Path(args.root_dir).resolve()
+    
+else:
+    current_script_path = Path(__file__).resolve()
+    project_root = current_script_path.parent.parent
+
 sys.path.append(str(project_root))
 
 base_dir = project_root

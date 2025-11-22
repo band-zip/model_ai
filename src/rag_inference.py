@@ -8,12 +8,20 @@ from pydantic import BaseModel, Field
 from typing import List
 from modelscope.hub.snapshot_download import snapshot_download
 from pathlib import Path
-import json, os, random, numpy as np, torch, sys
+import json, os, random, numpy as np, torch, sys, argparse
 from memory.qa_memory import SchoolQAMemory
 
+parser = argparse.ArgumentParser(description='校园问答系统')
+parser.add_argument('--root-dir', type=str, help='项目根目录路径')
+args = parser.parse_args()
 # 配置路径
-current_script_path = Path(__file__).resolve()
-project_root = current_script_path.parent.parent
+if args.root_dir:
+    project_root = Path(args.root_dir).resolve()
+    
+else:
+    current_script_path = Path(__file__).resolve()
+    project_root = current_script_path.parent.parent
+    
 sys.path.append(str(project_root))
 
 base_dir = project_root
