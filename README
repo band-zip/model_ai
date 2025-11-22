@@ -1,6 +1,7 @@
 # RAG for Student Guidelines QA
 
 ## 目录说明
+- configs/: 配置文件与提示词模板
 - src/: Python 源码
 - models/: 模型与向量库存储，以及长期记忆的存储
 - data/: 输入数据
