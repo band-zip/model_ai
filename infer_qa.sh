@@ -1,17 +1,21 @@
 #!/bin/bash
 # 设置项目根目录为脚本所在目录
-ROOT_DIR = $(dirname "$(realpath "$0")")
+ROOT_DIR=$(dirname "$(realpath "$0")")
 echo "项目根目录：$ROOT_DIR"
 
-# 激活虚拟环境
-source $ROOT_DIR/venv/bin/activate
+# 激活虚拟环境（如果存在）
+if [ -f "$ROOT_DIR/venv/bin/activate" ]; then
+    source "$ROOT_DIR/venv/bin/activate"
+    echo "虚拟环境已激活"
+fi
+
 set -e
 
 echo "Running QA inference..."
 
 # 创建输出目录
-mkdir -p outputs
+mkdir -p "$ROOT_DIR/outputs"
 
-python src/rag_inference.py
+python "$ROOT_DIR/src/rag_inference.py" --root-dir "$ROOT_DIR"
 
-echo "Results written to outputs/submission_task1.json"
+echo "结果已写入: $ROOT_DIR/outputs/submission_task1.json"
