@@ -8,20 +8,30 @@ from pydantic import BaseModel, Field
 from typing import List
 from modelscope.hub.snapshot_download import snapshot_download
 from pathlib import Path
-import json, os, random, numpy as np, torch
-
+import json, os, random, numpy as np, torch, sys
 from memory.qa_memory import SchoolQAMemory
-from configs.prompt_templates import PromptTemplateManager
 
-# === 配置路径 ===
-base_dir = Path(__file__).resolve().parent.parent
-embeddings_cache = base_dir / "models/embeddings"
-chroma_path = base_dir / "models/chroma_db"
+# 配置路径
+current_script_path = Path(__file__).resolve()
+project_root = current_script_path.parent.parent
+sys.path.append(str(project_root))
+
+base_dir = project_root
+embeddings_cache = base_dir / "models" / "embeddings"
+chroma_path = base_dir / "models" / "chroma_db"
 output_path = base_dir / "outputs"
+template_dir = base_dir / "configs" / "prompt_templates"
+
+for dir_path in [embeddings_cache, chroma_path, output_path, template_dir]:
+    dir_path.mkdir(parents=True, exist_ok=True)
+
+# 初始化模板管理器
+from configs.prompt_templates import PromptTemplateManager
+template_manager = PromptTemplateManager(template_dir) # 模板管理
+
+# 模型配置
 chinese_model_id = "damo/nlp_gte_sentence-embedding_chinese-base"
 model_save_path = embeddings_cache / "damo" / "nlp_gte_sentence-embedding_chinese-base"
-template_dir = base_dir / "configs" / "prompt_templates"
-template_manager = PromptTemplateManager(template_dir)
 
 
 class Entity(BaseModel):
@@ -49,14 +59,33 @@ def set_seed(seed=42):
 set_seed(42)  # 固定随机种子
 
 def get_user_role(memory) -> str:
-    # 从记忆中获取用户角色，没有则 anonymous
-    facts = memory.get_facts_str().split('\n')
-    for fact in facts:
-        if fact.startswith("用户="):
-            role = fact.split("=", 1)[1].strip()
-            if role in {"学生", "教师", "行政"}:
-                return role
-    return "anonymous"
+    """从记忆中获取用户角色，未设置时返回anonymous"""
+    facts_str = memory.get_facts_str().strip()
+    if not facts_str:
+        return "anonymous"
+    
+    facts_list = [line.strip() for line in facts_str.split('\n') if line.strip()]
+    
+    # 优先检查明确的"身份"字段
+    for fact in facts_list:
+        if fact.startswith("身份=") or fact.startswith("身份:"):
+            identity = fact.split("=", 1)[1].strip() if "=" in fact else fact.split(":", 1)[1].strip()
+            identity = identity
+            if "admin" in identity or "管理" in identity or "行政" in identity:
+                return "admin"
+            elif "教师" in identity or "老师" in identity:
+                return "teacher"
+    
+    # 检查"用户"字段
+    for fact in facts_list:
+        if fact.startswith("用户=") or fact.startswith("用户:"):
+            user_type = fact.split("=", 1)[1].strip() if "=" in fact else fact.split(":", 1)[1].strip()
+            user_type = user_type.lower()
+            if "教师" in user_type or "老师" in user_type:
+                return "teacher"
+            elif "admin" in user_type or "管理" in user_type or "行政" in user_type:
+                return "admin"
+    return "student" # 默认为学生
 
 # 1. 确保 embedding 模型已下载
 if not model_save_path.exists():
@@ -89,39 +118,16 @@ llm = OllamaLLM(model="qwen2.5vl:7b", temperature=0)
 parser = JsonOutputParser(pydantic_object=RAGResponse)
 format_instructions = parser.get_format_instructions()
 
-system_prompt = """你是一个教务处智能助理，请严格按以下规则回答：
 
-1.  **只要上下文包含与问题相关的流程、步骤、规定或指引，就应整合信息并回答**；
-   仅当完全无关或内容为空时，才回答：“抱歉，该问题不在我的知识范围内，请咨询相关部门。”
-2. **推理用户身份时，必须选择最可能的单一身份**（学生 / 教师 / 行政），禁止列出多个。例如：
-   - 提问“如何申请食堂活动”“怎么选修课” → 默认为“学生”；
-   - 提问“如何审批学生活动” → 可能为“行政”；
-   - 无法确定用户身份时，要引导用户输入身份。
-3. **回答必须结构清晰**：
-   - 流程类问题用“### 一、申请流程” + 分步骤；
-   - 规定类内容用“### 二、使用须知” + 分条目；
-   - 明确区分条件分支（如“若涉及校外人员...”）。
-4. **memory_write.facts 只能包含可持久化的用户状态**，例如：
-   - "用户=学生"
-   - "专业=计算机科学"
-   - "学院=信息工程学院"
-   - 不得包含规则、流程、条款或临时信息！
-5. 不要在 answer 中重复 facts 内容。
-"""
-# 5. 定义提示模板
-prompt_template = """
-上下文:
-{context}
+initial_role = "student" # 初始假设用户为学生
+initial_template = template_manager.get_template("school_qa", initial_role)
 
-问题: {question}
-
-{format_instructions}
-"""
-
+# 构建提示模板
 prompt = ChatPromptTemplate.from_messages([
-    ("system", system_prompt),
-    ("human", prompt_template),
+    ("system", initial_template["system_prompt"]),
+    ("human", initial_template["user_template"]),
 ])
+
 prompt = prompt.partial(format_instructions=format_instructions)
 
 # 6. 构建 RAG 链
@@ -142,10 +148,13 @@ def format_docs(docs):
         start = doc.metadata.get("start_index", 0)
         end = start + len(content)
 
-        if "流程" in title or "步骤" in content[:60]:
+        # 中文关键词判断文档类型
+        if "流程" in title or "步骤" in title or "方法" in title or "如何" in content[:60]:
             doc_type = "[流程说明]"
-        elif "须知" in title or "规定" in title or "要点" in content[:60] or "严禁" in content[:60]:
+        elif "须知" in title or "规定" in title or "条例" in title or "要求" in title or "严禁" in content[:60] or "禁止" in content[:60]:
             doc_type = "[管理规定]"
+        elif "申请" in title or "表单" in title or "材料" in title:
+            doc_type = "[申请材料]"
         else:
             doc_type = "[相关信息]"
 
@@ -199,7 +208,7 @@ def get_recent_chat_history(memory, max_rounds=1):
     recent_msgs = messages[-(max_rounds * 2):] if messages else []
     history_lines = []
     for msg in recent_msgs:
-        role = "User" if msg.type == "human" else "AI"
+        role = "用户" if msg.type == "human" else "助手"
         history_lines.append(f"{role}: {msg.content}")
     return "\n".join(history_lines)
 

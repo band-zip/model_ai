@@ -5,12 +5,8 @@ from langchain_core.documents import Document
 from modelscope.hub.snapshot_download import snapshot_download
 from pathlib import Path
 from langchain_community.embeddings import ModelScopeEmbeddings
+import os, random, numpy as np, torch, json, sys
 
-import os
-import random
-import numpy as np
-import torch
-import json
 
 def set_seed(seed=42):
     random.seed(seed)
@@ -23,11 +19,15 @@ def set_seed(seed=42):
 set_seed(42)  # 固定种子
 
 
-# === 配置路径 ===
-base_dir = Path(__file__).resolve().parent.parent
+# 配置路径
+current_script_path = Path(__file__).resolve()
+project_root = current_script_path.parent.parent
+sys.path.append(str(project_root))
+
+base_dir = project_root
 data_dir = base_dir / "data" / "basedata"
-embeddings_cache = base_dir / "models/embeddings"
-chroma_path = base_dir / "models/chroma_db"
+embeddings_cache = base_dir / "models" / "embeddings"
+chroma_path = base_dir / "models" / "chroma_db"
 
 # 1. 加载文档
 print("正在加载原始文档...")
