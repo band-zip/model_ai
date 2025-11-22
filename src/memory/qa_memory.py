@@ -86,12 +86,11 @@ class SchoolQAMemory:
                     self.facts = current_temp_facts + stable_facts
                     self.facts = list(dict.fromkeys(self.facts))  # 去重，保持顺序
 
-                    # 修复：变量名错误
-                    self.fact_metadata = data.get("metadata", {})  # 修复：原代码写成了 self.facts_metadata
-                    print(f"✅ 加载长期记忆: '{self.user_id}' 长期记忆 {len(stable_facts)} 个稳定事实")
+                    self.fact_metadata = data.get("metadata", {}) 
+                    print(f"加载长期记忆: '{self.user_id}' 长期记忆 {len(stable_facts)} 个稳定事实")
 
             except Exception as e:
-                print(f"⚠️ 加载长期记忆失败: {e}")
+                print(f"加载长期记忆失败: {e}")
 
     def save_long_term_memory(self):
         lock = get_file_lock(self.user_id)
@@ -111,7 +110,7 @@ class SchoolQAMemory:
                 with open(self.long_term_file, 'w', encoding='utf-8') as f:
                     json.dump({
                         "stable_facts": stable_facts,
-                        "temporary_facts": temp_facts[:5],  # 修复：原代码写成了 "temporary_metadata"
+                        "temporary_facts": temp_facts[:5],
                         "metadata": self.fact_metadata,
                         "last_updated": str(datetime.now())
                     }, f, ensure_ascii=False, indent=2)
@@ -183,7 +182,7 @@ class SchoolQAMemory:
         
         # 只返回未过期的事实
         valid_facts = [
-            fact for fact in self.facts  # 修复：原代码使用了 self.user_facts
+            fact for fact in self.facts 
             if not self._is_fact_expired(fact, current_round)
         ]
         

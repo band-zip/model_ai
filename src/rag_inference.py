@@ -21,7 +21,7 @@ if args.root_dir:
 else:
     current_script_path = Path(__file__).resolve()
     project_root = current_script_path.parent.parent
-    
+
 sys.path.append(str(project_root))
 
 base_dir = project_root
@@ -222,7 +222,7 @@ def get_recent_chat_history(memory, max_rounds=1):
 
 
 if __name__ == "__main__":
-    user_id = "230200401"
+    user_id = "2302"
     memory = SchoolQAMemory(user_id=user_id)
     print("校园问答系统启动（记忆最近3轮）")
     
