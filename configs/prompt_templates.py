@@ -1,5 +1,7 @@
-import json, datetime
+import json, logging
 from pathlib import Path
+from datetime import datetime
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 class PromptTemplateManager:
     """提示模板管理器，支持多模板、权限控制和版本管理"""
@@ -7,25 +9,47 @@ class PromptTemplateManager:
     def __init__(self, templates_dir: Path):
         self.templates_dir = templates_dir
         self.templates = {}
+        logging.info(f"初始化模板管理器，模板目录: {self.templates_dir.absolute()}")
         self.load_templates()
     
     def load_templates(self):
         """从配置文件加载模板"""
+        logging.info("正在加载模板文件...")
         if not self.templates_dir.exists():
+            logging.info(f"模板目录不存在，创建目录: {self.templates_dir}")
             self.templates_dir.mkdir(parents=True, exist_ok=True)
             self._create_default_templates()
+            self._load_template_files()
+            return
+        self._load_template_files()
         
+        if not self.templates:
+            logging.warning("未找到现有模板，创建默认模板")
+            self._create_default_templates()
+            self._load_template_files()
+        
+    def _load_template_files(self):
+        self.templates = {}  # 清空现有模板
+        template_files = list(self.templates_dir.glob("*.json"))
+        
+        if not template_files:
+            logging.warning(f"模板目录中没有找到JSON文件: {self.templates_dir}")
+            return
+        
+        logging.info(f"找到 {len(template_files)} 个模板文件: {[f.name for f in template_files]}")
         for template_file in self.templates_dir.glob("*.json"):
             try:
                 with open(template_file, 'r', encoding='utf-8') as f:
                     template_data = json.load(f)
                     template_name = template_file.stem
                     self.templates[template_name] = template_data
+                    logging.info(f"成功加载模板: {template_name} (版本: {template_data.get('version', '未知')})")
             except Exception as e:
                 print(f"加载模板 {template_file} 失败: {e}")
     
     def _create_default_templates(self):
         """创建默认模板（校园问答模板）"""
+        logging.info("创建默认模板文件...")
         school_qa_template = {
             "system_prompt": """你是一个教务处智能助理，请严格按以下规则回答：
             1. **回答原则**：只要上下文包含与问题相关的流程、步骤、规定或指引，就应整合信息并回答；仅当完全无关或内容为空时，才回答："抱歉，该问题不在我的知识范围内，请咨询相关部门。"
@@ -91,8 +115,9 @@ class PromptTemplateManager:
     def get_template(self, template_name: str, user_role: str = "anonymous") -> dict:
         """根据权限获取模板"""
         if template_name not in self.templates:
-            # 尝试加载一次（可能新创建）
-            self.load_templates()
+            logging.warning(f"模板 '{template_name}' 不在内存中，尝试重新加载")
+            self.load_templates()  # 重新加载所有模板
+
             if template_name not in self.templates:
                 raise ValueError(f"模板 '{template_name}' 不存在")
         
@@ -102,8 +127,9 @@ class PromptTemplateManager:
         # 权限验证：支持显式角色或"all"通配符
         if user_role not in allowed_roles and "all" not in allowed_roles:
             # 返回一个基础模板，不暴露敏感信息
+            logging.warning(f"用户角色 '{user_role}' 无权使用模板 '{template_name}'，返回降级模板")
             return self._get_fallback_template(user_role)
-        
+        logging.info(f"成功获取模板 '{template_name}' (用户角色: {user_role})")
         return template
     
     def _get_fallback_template(self, user_role: str) -> dict:
@@ -122,3 +148,7 @@ class PromptTemplateManager:
                         "version": "fallback",
                         "description": "权限不足时的降级模板"
         }
+    
+    def list_available_templates(self) -> list:
+        """列出所有可用模板"""
+        return list(self.templates.keys())
