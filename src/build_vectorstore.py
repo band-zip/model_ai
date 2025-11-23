@@ -1,5 +1,5 @@
 from langchain_community.document_loaders import TextLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter # 导入切分器
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
 from modelscope.hub.snapshot_download import snapshot_download
@@ -39,31 +39,8 @@ chroma_path = base_dir / "models" / "chroma_db"
 # 1. 加载文档
 print("正在加载原始文档...")
 metadata_dict = {}
-meta_json = data_dir / "dataset.jsonl"
 
-if meta_json.exists():
-    with open(meta_json, "r", encoding="utf-8") as f:
-        for line_num, line in enumerate(f, 1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line)
-                doc_id = str(record.get("id", f"line_{line_num}"))
-                meta = {
-                    "title": record.get("title", ""),
-                    "source_path": record.get("source_path", "")
-                }
-                metadata_dict[doc_id] = meta
-            except json.JSONDecodeError as e:
-                print(f"第 {line_num} 行 JSON 解析失败: {e}")
-                continue
-    print(f"加载元数据: {len(metadata_dict)} 条")
-else:
-    print("未找到 dataset.jsonl，仅使用文件名作为 doc_id")
-
-
-# === 2. 加载所有 .txt 文档 ===
+# === 2. 加载所有 .txt 文档 并记录位置信息 ===
 documents = []
 txt_files = sorted(
     data_dir.glob("*.txt"),
@@ -76,32 +53,106 @@ for txt_file in txt_files:
         continue  # 跳过非数字命名文件
 
     try:
-        content = txt_file.read_text(encoding="utf-8").strip()
-        if not content:
-            continue
+        content = txt_file.read_text(encoding="utf-8")
+        # 注意：这里我们获取的是原始文件的完整内容
+        original_start_index = 0 # 整个文件的起始索引是0
+        original_end_index = len(content) # 整个文件的结束索引是内容长度
+        # 为了后续可能的切分，我们先创建一个包含完整内容的 Document
+        # 并记录其在原始文件中的位置
+        original_document = Document(
+            page_content=content,
+            metadata={
+                "doc_id": doc_id,
+                "original_start_index": original_start_index,
+                "original_end_index": original_end_index
+            }
+        )
+        documents.append(original_document)
+
     except Exception as e:
         print(f"读取失败 {txt_file}: {e}")
         continue
 
-    # 构建 metadata
-    metadata = {"doc_id": doc_id}  # 必含 doc_id
+print(f"共加载 {len(documents)} 份原始文档")
+
+# --- 3. 文档切分 (如果需要) ---
+USE_SPLITTER = True # 设置为 False 如果不需要切分
+if USE_SPLITTER:
+    print("正在切分文档...")
+    text_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=500, 
+        chunk_overlap=200, # 块之间的重叠字符数
+        separators=["\n\n", "\n", "。", "！", "？", "，", " ", ""], # 切分符优先级
+        keep_separator=True # 保留切分符
+    )
+    split_documents = []
+    for doc in documents:
+        # 获取原始内容和元数据
+        original_content = doc.page_content
+        original_metadata = doc.metadata.copy() # 复制元数据
+
+        # 切分内容
+        split_texts = text_splitter.split_text(original_content)
+        # 计算每个切分块在原始内容中的位置
+        current_pos = 0
+        for i, split_text in enumerate(split_texts):
+            # 计算当前块在原始内容中的起始和结束位置
+            start_pos_in_original = original_content.find(split_text, current_pos)
+            if start_pos_in_original == -1:
+                print(f"警告：在原始文档 {original_metadata['doc_id']} 中找不到切分块 {i} 的内容。")
+                continue
+            end_pos_in_original = start_pos_in_original + len(split_text)
+
+            # 创建新的 Document 对象，包含位置信息
+            new_metadata = original_metadata.copy()
+            new_metadata["start_index"] = start_pos_in_original
+            new_metadata["end_index"] = end_pos_in_original
+            # 可选：添加块序号
+            new_metadata["chunk_index"] = i
+
+            new_doc = Document(page_content=split_text, metadata=new_metadata)
+            split_documents.append(new_doc)
+            current_pos = end_pos_in_original # 更新当前位置，用于下一个块的查找
+
+    documents = split_documents # 用切分后的文档列表替换原来的
+    print(f"切分后共有 {len(documents)} 个文档块")
+
+# --- 4. 合并 JSON 元数据 ---
+# 在切分后或切分前（取决于 USE_SPLITTER），合并 JSON 元数据
+final_documents = []
+for doc in documents:
+    doc_id = doc.metadata["doc_id"]
+    new_metadata = {"doc_id": doc_id} # 初始化元数据
 
     # 合并 JSON 元数据（如果存在）
     if doc_id in metadata_dict:
         meta = metadata_dict[doc_id]
         for k, v in meta.items():
             if isinstance(v, (str, int, float, bool)):
-                metadata[k] = v
+                new_metadata[k] = v
             else:
-                metadata[k] = str(v)  # 转为字符串，兼容 Chroma
+                new_metadata[k] = str(v)  # 转为字符串，兼容 Chroma
 
-    # 创建 Document
-    doc = Document(page_content=content, metadata=metadata)
-    documents.append(doc)
+    # 合并位置信息（来自原始或切分后的文档）
+    # start_index 和 end_index 已经在切分逻辑中添加到 metadata
+    # 或者如果 USE_SPLITTER=False，原始的 original_start_index 和 original_end_index 也在 metadata 中
+    # 我们统一使用 start_index 和 end_index 作为 citation 的 span
+    if "start_index" in doc.metadata and "end_index" in doc.metadata:
+        new_metadata["start_index"] = doc.metadata["start_index"]
+        new_metadata["end_index"] = doc.metadata["end_index"]
+    elif "original_start_index" in doc.metadata and "original_end_index" in doc.metadata:
+        # 如果没有切分，使用原始位置
+        new_metadata["start_index"] = doc.metadata["original_start_index"]
+        new_metadata["end_index"] = doc.metadata["original_end_index"]
 
-print(f"共加载 {len(documents)} 份文档")
+    # 创建最终的 Document
+    final_doc = Document(page_content=doc.page_content, metadata=new_metadata)
+    final_documents.append(final_doc)
 
-# 3. 下载 embedding 模型
+documents = final_documents
+print(f"最终处理后的文档数量: {len(documents)}")
+
+# 5. 下载 embedding 模型
 os.makedirs(embeddings_cache, exist_ok=True)
 print("检查并下载 embedding 模型...")
 model_id = "damo/nlp_gte_sentence-embedding_chinese-base"
@@ -120,7 +171,7 @@ else:
 embedding = ModelScopeEmbeddings(model_id=model_dir)
 
 
-# 5. 构建并持久化向量库
+# 6. 构建并持久化向量库
 print(f"正在创建向量库并保存到: {chroma_path}")
 os.makedirs(chroma_path, exist_ok=True)
 
@@ -132,3 +183,4 @@ vectorstore = Chroma.from_documents(
 )
 
 print("向量库构建完成！")
+

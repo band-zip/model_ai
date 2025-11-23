@@ -2,17 +2,17 @@ from langchain_chroma import Chroma
 from langchain_community.embeddings import ModelScopeEmbeddings
 from langchain_ollama import OllamaLLM
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnablePassthrough
-from langchain_core.output_parsers import JsonOutputParser
-from pydantic import BaseModel, Field
-from typing import List
+from langchain_core.runnables import RunnableLambda
 from modelscope.hub.snapshot_download import snapshot_download
 from pathlib import Path
-import json, os, random, numpy as np, torch, sys, argparse
+import json, os, random, numpy as np, torch, sys, argparse, re, logging
 from memory.qa_memory import SchoolQAMemory
+from typing import Dict, Any, List
+from langchain_core.runnables import RunnableParallel
 
 parser = argparse.ArgumentParser(description='校园问答系统')
 parser.add_argument('--root-dir', type=str, help='项目根目录路径')
+parser.add_argument('--debug', action='store_true', help='启用调试模式')
 args = parser.parse_args()
 # 配置路径
 if args.root_dir:
@@ -37,24 +37,13 @@ for dir_path in [embeddings_cache, chroma_path, output_path, template_dir]:
 from configs.prompt_templates import PromptTemplateManager
 template_manager = PromptTemplateManager(template_dir) # 模板管理
 
+# 配置日志
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
 # 模型配置
 chinese_model_id = "damo/nlp_gte_sentence-embedding_chinese-base"
 model_save_path = embeddings_cache / "damo" / "nlp_gte_sentence-embedding_chinese-base"
-
-
-class Entity(BaseModel):
-    text: str = Field(description="提取的关键字段，如'身份证'、'学号'")
-    type: str = Field(default="FIELD", description="实体类型")
-
-class MemoryWrite(BaseModel):
-    facts: List[str] = Field(description="推理出的用户状态或事实")
-    ttl_rounds: int = Field(default=3, description="记忆保留轮数")
-
-class RAGResponse(BaseModel):
-    id: str = Field(description="问题唯一标识，如 q001")
-    answer: str = Field(description="对问题的自然语言回答")
-    entities: List[Entity] = Field(default_factory=list)
-    memory_write: MemoryWrite
 
 def set_seed(seed=42):
     random.seed(seed)
@@ -67,7 +56,6 @@ def set_seed(seed=42):
 set_seed(42)  # 固定随机种子
 
 def get_user_role(memory) -> str:
-    """从记忆中获取用户角色，未设置时返回anonymous"""
     facts_str = memory.get_facts_str().strip()
     if not facts_str:
         return "anonymous"
@@ -106,7 +94,6 @@ if not model_save_path.exists():
 
 embedding = ModelScopeEmbeddings(model_id=str(model_save_path))
 
-
 # 3. 加载已存在的向量库
 print("正在加载向量库...")
 if not (chroma_path / "chroma.sqlite3").exists():
@@ -122,21 +109,27 @@ retriever = vectorstore.as_retriever()
 # 4. 初始化 LLM
 llm = OllamaLLM(model="qwen2.5vl:7b", temperature=0)
 
-# 5. 定义输出解析器和提示模板
-parser = JsonOutputParser(pydantic_object=RAGResponse)
-format_instructions = parser.get_format_instructions()
+# 移除静态prompt，改为在链中动态创建
+# initial_role = "student" # 初始假设用户为学生
+# initial_template = template_manager.get_template("school_qa", initial_role)
+# prompt = ChatPromptTemplate.from_messages([
+#     ("system", initial_template["system_prompt"]),
+#     ("human", initial_template["user_template"]),
+# ])
 
+# 专门用于存储用户事实
+user_facts_vectorstore = Chroma(
+    collection_name="user_facts",
+    embedding_function=embedding,
+    persist_directory=str(chroma_path)
+)
 
-initial_role = "student" # 初始假设用户为学生
-initial_template = template_manager.get_template("school_qa", initial_role)
-
-# 构建提示模板
-prompt = ChatPromptTemplate.from_messages([
-    ("system", initial_template["system_prompt"]),
-    ("human", initial_template["user_template"]),
-])
-
-prompt = prompt.partial(format_instructions=format_instructions)
+# 专门用于存储对话历史片段
+conversation_history_vectorstore = Chroma(
+    collection_name="conversation_history",
+    embedding_function=embedding,
+    persist_directory=str(chroma_path)
+)
 
 # 6. 构建 RAG 链
 def format_docs(docs):
@@ -156,7 +149,7 @@ def format_docs(docs):
         start = doc.metadata.get("start_index", 0)
         end = start + len(content)
 
-        # 中文关键词判断文档类型
+        # 关键词判断文档类型
         if "流程" in title or "步骤" in title or "方法" in title or "如何" in content[:60]:
             doc_type = "[流程说明]"
         elif "须知" in title or "规定" in title or "条例" in title or "要求" in title or "严禁" in content[:60] or "禁止" in content[:60]:
@@ -174,176 +167,249 @@ def format_docs(docs):
         formatted.append(block)
     return "\n\n".join(formatted)
 
+def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chroma, conv_history_db: Chroma):
 
-rag_chain = (
-    {"context": retriever | format_docs, "question": RunnablePassthrough()}
-    | prompt
-    | llm
-    | parser
-)
+    def retrieve_and_prepare_inputs(inputs: Dict[str, Any]) -> Dict[str, Any]:
+        question = inputs["question"]
+        original_question = question
+        memory_instance = inputs["memory_instance"] # 获取memory实例，里面有user_id
 
-def rewrite_query(llm, chat_history: str, current_question: str, max_retries=2) -> str:
-    if not chat_history.strip():
-        return current_question
+        # 1. 检索主知识库文档
+        context_docs = vectorstore.similarity_search(question, k=5)
 
-    prompt = f"""你是一个智能问答助手，请将用户的当前问题改写成一个**独立、完整、无指代**的问题。
-        要求：
-        - 必须保留原意；
-        - 替换掉“它”、“那个”、“刚才”、“上面说的”等模糊指代；
-        - 不要添加新信息；
-        - 只输出改写后的问题，不要任何解释、前缀或标点结尾。
+        # 2. 检索相关用户事实
+        user_facts_docs = user_facts_db.similarity_search(question, k=3, filter={"user_id": memory_instance.user_id})
+        user_facts_str = "\n".join([doc.page_content for doc in user_facts_docs])
 
-        对话历史：
-        {chat_history}
+        # 3. 检索相关对话历史片段
+        conv_history_docs = conv_history_db.similarity_search(question, k=3, filter={"user_id": memory_instance.user_id})
+        conv_history_str = "\n".join([doc.page_content for doc in conv_history_docs])
 
-        当前问题：
-        {current_question}
+        # 4. 格式化主知识库文档
+        formatted_context = format_docs(context_docs)
 
-        改写后的问题："""
+        # 5. 构建注入 Prompt 的用户信息字符串
+        user_info_parts = []
+        if user_facts_str:
+            user_info_parts.append(f"[用户事实]\n{user_facts_str}")
+        if conv_history_str:
+            user_info_parts.append(f"[相关对话历史]\n{conv_history_str}")
+        user_info_str = "\n\n".join(user_info_parts)
 
-    for _ in range(max_retries):
+        # 6. 构建最终的 enriched_question
+        enriched_question = question
+        if user_info_str:
+            enriched_question = f"{user_info_str}\n\n[问题]\n{question}"
+
+        # 7. 根据用户角色动态获取模板
+        current_role = get_user_role(memory_instance)
+        template = template_manager.get_template("school_qa", current_role)
+        
+        return {
+            "context": formatted_context,
+            "question": enriched_question,
+            "original_question": original_question,
+            "memory_instance": memory_instance,
+            "user_role": current_role,
+            "template": template
+        }
+
+    # 调用 LLM，尝试解析 JSON 返回
+    def call_llm_raw(inputs: Dict[str, Any]) -> Any:
+        context = inputs["context"]
+        enriched_question = inputs["question"]
+        template = inputs["template"]
+        
+        # 动态创建prompt
+        dynamic_prompt = ChatPromptTemplate.from_messages([
+            ("system", template["system_prompt"]),
+            ("human", template["user_template"]),
+        ])
+        
+        # 构造 prompt 输入（相同 key 名称）
+        prompt_value = dynamic_prompt.invoke({"context": context, "question": enriched_question})
+        raw_output = llm.invoke(prompt_value)
+        
+        # 统一拿到字符串
+        if hasattr(raw_output, 'content'):
+            text = raw_output.content
+        elif isinstance(raw_output, dict):
+            # 某些 wrapper 返回 dict 包含 "text"/"result"
+            text = raw_output.get("text") or raw_output.get("result") or str(raw_output)
+        else:
+            text = str(raw_output)
+        
+        text = text.strip()  # 修复：移到return之前
+        
+        # 尝试解析 JSON
         try:
-            response = llm.invoke(prompt)
-            rewritten = response.strip() # 字符串
-            if rewritten and rewritten != current_question and len(rewritten) <= 200:
-                return rewritten
-        except Exception as e:
-            continue  # 重试或最终回退
-    return current_question
+            parsed = json.loads(text)
+            return parsed  # 返回 dict
+        except Exception:
+            # 尝试从文本中提取第一个 JSON 对象（宽容解析）
+            m = re.search(r'(\{.*\})', text, flags=re.S)
+            if m:
+                try:
+                    parsed = json.loads(m.group(1))
+                    return parsed
+                except Exception:
+                    pass
+        # 回退：返回原始字符串
+        return text
+    
+    # --- 修改：链结构 ---
+    # 1. 检索并准备输入
+    retrieval_and_prepare_step = RunnableLambda(retrieve_and_prepare_inputs)
 
-def get_recent_chat_history(memory, max_rounds=1):
-    messages = memory.history.messages
-    recent_msgs = messages[-(max_rounds * 2):] if messages else []
-    history_lines = []
-    for msg in recent_msgs:
-        role = "用户" if msg.type == "human" else "助手"
-        history_lines.append(f"{role}: {msg.content}")
-    return "\n".join(history_lines)
+    # 2. 并行执行：LLM 调用 (获取原始字符串) 和 传递原始信息
+    llm_and_passthrough = RunnableParallel({
+        "llm_raw_output": call_llm_raw, # 获取原始字符串输出
+        "original_question": lambda x: x["original_question"],
+        "memory_instance": lambda x: x["memory_instance"]
+    })
+
+    # 3. 更新记忆 (不再解析 JSON，直接处理原始字符串作为 answer)
+    def update_memory_step(inputs: Dict[str, Any]) -> Dict[str, Any]:
+        llm_out = inputs["llm_raw_output"]
+        original_question = inputs["original_question"]
+        memory_instance = inputs["memory_instance"]
+
+        result = {
+            "id": "",
+            "answer": "",
+            "entities": [],
+            "memory_write": {"facts": [], "ttl_rounds": 3},
+        }
+
+        # 如果 llm_out 是 dict（已解析），按 schema 取值
+        if isinstance(llm_out, dict):
+            result["id"] = llm_out.get("id", "")
+            result["answer"] = llm_out.get("answer", "") or ""
+            result["entities"] = llm_out.get("entities", []) or []
+            result["memory_write"] = llm_out.get("memory_write", {"facts": [], "ttl_rounds": 3}) or {"facts": [], "ttl_rounds": 3}
+        else:
+            # 回退：把原始文本作为 answer 并尝试从文本中提取简单 facts（保留原逻辑）
+            result["answer"] = str(llm_out)
+
+            facts_match = re.search(r'记忆更新:\s*(.*)', result["answer"])
+            if facts_match:
+                facts_text = facts_match.group(1).strip()
+                fact_pairs = [pair.strip() for pair in facts_text.split(',')]
+                extracted_facts = []
+                for pair in fact_pairs:
+                    if '=' in pair:
+                        key, value = pair.split('=', 1)
+                        key = key.strip()
+                        value = value.strip()
+                        ALLOWED_FACT_KEYS = {'用户', '身份', '专业', '学院', '班级', '学号', '工号', '姓名', '年级'}
+                        if key in ALLOWED_FACT_KEYS:
+                            extracted_facts.append(f"{key}={value}")
+                if extracted_facts:
+                    result["memory_write"]["facts"] = extracted_facts
+
+        # 继续原有写记忆/持久化逻辑（保持不变）
+        memory_instance.add_human_message(original_question)
+        memory_instance.add_ai_message(result["answer"])
+
+        conversation_summary = f"用户: {original_question}\n助手: {result['answer']}"
+        conv_history_db.add_texts(
+            texts=[conversation_summary],
+            metadatas=[{"round": len(memory_instance.history.messages) // 2, "user_id": memory_instance.user_id}]
+        )
+
+        raw_facts = result["memory_write"].get("facts", [])
+        ttl_rounds = result["memory_write"].get("ttl_rounds", 3)
+        if raw_facts:
+            ALLOWED_FACT_KEYS = {'用户', '身份', '专业', '学院', '班级', '学号', '工号', '姓名', '年级'}
+            normalized_facts = []
+            for fact in raw_facts:
+                fact = fact.strip()
+                if not fact:
+                    continue
+                if ":" in fact and "=" not in fact:
+                    parts = fact.split(":", 1)
+                    key = parts[0].strip()
+                    value = parts[1].strip()
+                    fact = f"{key}={value}"
+                if "=" in fact:
+                    key = fact.split("=", 1)[0].strip()
+                    if key in ALLOWED_FACT_KEYS:
+                        normalized_facts.append(fact)
+
+            if normalized_facts:
+                user_facts_db.add_texts(
+                    texts=normalized_facts,
+                    metadatas=[{"ttl_rounds": ttl_rounds, "added_at_round": len(memory_instance.history.messages) // 2, "user_id": memory_instance.user_id} for _ in normalized_facts]
+                )
+                logger.info(f"更新记忆 (TTL={ttl_rounds}轮): {', '.join(normalized_facts)}")
+
+        return result
+
+    # 4. 完整链
+    full_chain = (
+        retrieval_and_prepare_step # -> {"context": "...", "question": "...", "original_question": "...", "memory_instance": ..., "template": ...}
+        | llm_and_passthrough # -> {"llm_raw_output": "...", "original_question": "...", "memory_instance": ...}
+        | RunnableLambda(update_memory_step) # -> {"answer": "...", "memory_write": {...}}
+    )
+
+    return full_chain
 
 
 if __name__ == "__main__":
-    user_id = "2302"
-    memory = SchoolQAMemory(user_id=user_id)
-    print("校园问答系统启动（记忆最近3轮）")
+    debug_mode = args.debug  # 使用全局 args
     
-    # 定义合法记忆字段
-    ALLOWED_FACT_KEYS = {'用户', '身份', '专业', '学院', '班级', '学号', '工号', '姓名', '年级'}
+    user_id = "11"
+    memory = SchoolQAMemory(user_id=user_id, max_messages=2)
+    print("校园问答系统启动")
+
+    rag_chain_with_memory = create_memory_augmented_rag_chain(memory, user_facts_vectorstore, conversation_history_vectorstore)
 
     question_id_counter = 1
     total_result = {}
 
     while True:
-        user_input = input("\n学生/老师/行政人员: ").strip()
+        user_input = input("\n学生/老师/行政人员(按 Enter 键退出): ").strip()
         if not user_input or user_input.lower() in ["quit", "exit"]:
             break
 
-        # === 1. 获取当前有效的用户事实（不再仅限"user="）===
-        facts_str = memory.get_facts_str().strip()
-        print(f"[DEBUG] 当前有效记忆:\n{facts_str or '无'}")
+        # --- 调试输出（条件化） ---
+        if debug_mode:
+            current_facts_docs = user_facts_vectorstore.similarity_search(user_input, k=5, filter={"user_id": user_id})
+            current_facts_str = "\n".join([doc.page_content for doc in current_facts_docs])
+            print(f"[DEBUG] 检索到的相关用户事实:\n{current_facts_str or '无'}")
 
-        # === 2. 获取最近1轮对话用于重写问题 ===
-        chat_history_for_rewrite = get_recent_chat_history(memory, max_rounds=1)
+            current_conv_docs = conversation_history_vectorstore.similarity_search(user_input, k=5, filter={"user_id": user_id})
+            current_conv_str = "\n".join([doc.page_content for doc in current_conv_docs])
+            print(f"[DEBUG] 检索到的相关对话历史:\n{current_conv_str or '无'}")
 
-        # === 3. 重写当前问题（解决指代）===
-        rewritten_query = rewrite_query(llm, chat_history_for_rewrite, user_input)
-        print(f"[DEBUG] 重写后的问题: '{rewritten_query}'")
-
-        # === 4. 用重写后的问题进行检索 ===
-        retrieved_docs = retriever.invoke(rewritten_query)
-        # 去重
-        seen_doc_ids = set()
-        unique_retrieved_docs = []
-        for doc in retrieved_docs:
-            doc_id = doc.metadata.get("doc_id", "unknown")
-            if doc_id not in seen_doc_ids:
-                seen_doc_ids.add(doc_id)
-                unique_retrieved_docs.append(doc)
-        context_str = format_docs(unique_retrieved_docs)
-
-        # === 5. 构建给 LLM 的完整输入（含用户信息）===
-        enriched_question = rewritten_query
-        if facts_str:
-            enriched_question = f"[用户信息]\n{facts_str}\n\n[问题]\n{rewritten_query}"
-
-        # === 6. 调用 LLM 生成回答 ===
+        # 调用增强的 RAG 链
         try:
-            chain_without_retriever = prompt | llm | parser
-            result = chain_without_retriever.invoke({
-                "context": context_str,
-                "question": enriched_question
-            })
-            if not result.get("id"):
-                result["id"] = f"q{question_id_counter:03d}"
+            inputs = {"question": user_input, "memory_instance": memory}
+            result = rag_chain_with_memory.invoke(inputs)
+            # 为每个问题生成一个 ID
+            result["id"] = f"q{question_id_counter:03d}"
         except Exception as e:
-            print(f"模型解析失败: {e}")
+            logger.error(f"链执行失败: {e}", exc_info=True)
             result = {
                 "id": f"q{question_id_counter:03d}",
                 "answer": "抱歉，我暂时无法回答这个问题。",
-                "entities": [],
-                "memory_write": {"facts": [], "ttl_rounds": 3}
+                "entities":[{"text":"","type":"FIELD"}],
+                "memory_write": {"facts": [], "ttl_rounds": 1}
             }
 
-        # === 7. 处理 citations（用于 output.json）===
+        # 处理 citations
+        retrieved_docs_for_citation = vectorstore.similarity_search(user_input, k=3)
         result["citations"] = []
-        for doc in unique_retrieved_docs:
+        for doc in retrieved_docs_for_citation:
             start = doc.metadata.get("start_index", 0)
             end = start + len(doc.page_content)
             doc_id = doc.metadata.get("doc_id", "unknown")
-            result["citations"].append({"doc id": doc_id, "span": [start, end]})
+            citation_entry = {
+                "doc id": doc_id, 
+                "span": [start, end]
+            }
+            result["citations"].append(citation_entry)
 
-        # 调试输出
-        print(f"\n🔍【DEBUG】检索结果详情 (query: '{rewritten_query}')")
-        for i, doc in enumerate(unique_retrieved_docs, 1):
-            doc_id = doc.metadata.get("doc_id", "unknown")
-            title = doc.metadata.get("title", "N/A")
-            # 由于Chroma不直接返回分数，我们省略相似度显示
-            preview = doc.page_content[:80].replace('\n', ' ')
-            print(f"  [{i}] 文档ID: {doc_id} | 标题: {title}")
-            print(f"       预览: {preview}...")
-        print(f"✅ 最终使用 {len(unique_retrieved_docs)} 个文档生成回答")
-
-        # === 8. 更新记忆（单一、智能更新点）===
-        # 先添加对话历史
-        memory.add_human_message(user_input)
-        memory.add_ai_message(result["answer"])
-        
-        # 智能更新事实 - 核心优化点
-        if isinstance(result.get("memory_write"), dict):
-            raw_facts = result["memory_write"].get("facts", [])
-            ttl_rounds = result["memory_write"].get("ttl_rounds", 3)  # 获取TTL值
-            
-            if raw_facts:
-                # 规范化事实并应用白名单
-                normalized_facts = []
-                for fact in raw_facts:
-                    fact = fact.strip()
-                    if not fact:
-                        continue
-                    
-                    # 统一格式为 key=value
-                    if ":" in fact and "=" not in fact:
-                        parts = fact.split(":", 1)
-                        key = parts[0].strip()
-                        value = parts[1].strip()
-                        fact = f"{key}={value}"
-                    
-                    if "=" in fact:
-                        key = fact.split("=", 1)[0].strip()
-                        if key in ALLOWED_FACT_KEYS:
-                            normalized_facts.append(fact)
-                
-                # 调用update_facts并传递TTL
-                if normalized_facts:
-                    memory.update_facts(normalized_facts, ttl_rounds)
-                    print(f"🧠 更新记忆 (TTL={ttl_rounds}轮): {', '.join(normalized_facts)}")
-                    print(f"💾 当前完整记忆状态:\n{memory.get_facts_str() or '无'}")
-        else:
-            # 兼容旧格式
-            raw_facts = result.get("memory_write", {}).get("facts", [])
-            if raw_facts:
-                memory.update_facts(raw_facts)
-
-        # === 9. 输出结果 ===
         print(f"\n回答: {result['answer']}")
         if result.get("memory_write", {}).get("facts"):
             raw_facts = result["memory_write"]["facts"]
@@ -352,11 +418,12 @@ if __name__ == "__main__":
         total_result[result["id"]] = result
         question_id_counter += 1
 
-    # === 10. 保存最终结果 ===
     output_path.mkdir(parents=True, exist_ok=True)
     output_file = output_path / "submission_task1.json"
     with open(output_file, "w", encoding="utf-8") as f:
         json.dump(total_result, f, ensure_ascii=False, indent=2)
-    
-    print(f"\n✅ 问答结束，结果已保存至: {output_file}")
-    print(f"📊 共处理 {question_id_counter-1} 个问题")
+    logger.info(f"结果已保存到: {output_file}")
+    print(f"\n共处理 {len(total_result)} 个问题，结果已保存")
+
+
+   
