@@ -55,6 +55,70 @@ def set_seed(seed=42):
 
 set_seed(42)  # 固定随机种子
 
+def extract_facts_with_llm(question: str, answer: str, conversation_history: str, llm_instance) -> List[str]:
+    """使用LLM从对话中提取用户事实（姓名、身份等）"""
+    fact_extraction_prompt = f"""你是一个信息提取助手。请从以下对话中提取用户的个人信息。
+
+    对话历史：
+    {conversation_history}
+
+    当前问题：{question}
+    当前回答：{answer}
+
+    请仔细分析对话，提取以下类型的用户信息（如果存在）：
+    - 姓名：用户提到的自己的名字
+    - 身份：用户是学生、教师还是管理员
+    - 其他信息：学号、专业、学院、班级、年级等
+
+    **重要规则：**
+    1. 只提取用户**明确说明**的信息，不要猜测或推断
+    2. 如果用户说"我叫XXX"，提取"姓名=XXX"
+    3. 如果用户说"我是学生/教师/管理员"，提取对应的身份（身份=学生/身份=教师/身份=管理员）
+    4. 如果信息不明确或不确定，不要提取
+    5. 输出格式：每行一个事实，格式为"键=值"，例如：
+    姓名=张三
+    身份=学生
+
+    如果没有可提取的信息，只输出"无"。
+
+    提取的事实："""
+
+    try:
+        response = llm_instance.invoke(fact_extraction_prompt)
+        if hasattr(response, 'content'):
+            text = response.content
+        elif isinstance(response, dict):
+            text = response.get("text") or response.get("result") or str(response)
+        else:
+            text = str(response)
+        
+        text = text.strip()
+        
+        # 解析提取的事实
+        if text == "无" or not text:
+            return []
+        
+        facts = []
+        ALLOWED_FACT_KEYS = {'用户', '身份', '专业', '学院', '班级', '学号', '工号', '姓名', '年级'}
+        
+        for line in text.split('\n'):
+            line = line.strip()
+            if not line:
+                continue
+            
+            # 处理"键=值"格式
+            if '=' in line:
+                key, value = line.split('=', 1)
+                key = key.strip()
+                value = value.strip()
+                if key in ALLOWED_FACT_KEYS and value:
+                    facts.append(f"{key}={value}")
+        
+        return facts
+    except Exception as e:
+        logger.warning(f"LLM事实提取失败: {e}")
+        return []
+
 def get_user_role(memory) -> str:
     facts_str = memory.get_facts_str().strip()
     if not facts_str:
@@ -108,14 +172,6 @@ retriever = vectorstore.as_retriever()
 
 # 4. 初始化 LLM
 llm = OllamaLLM(model="qwen2.5vl:7b", temperature=0)
-
-# 移除静态prompt，改为在链中动态创建
-# initial_role = "student" # 初始假设用户为学生
-# initial_template = template_manager.get_template("school_qa", initial_role)
-# prompt = ChatPromptTemplate.from_messages([
-#     ("system", initial_template["system_prompt"]),
-#     ("human", initial_template["user_template"]),
-# ])
 
 # 专门用于存储用户事实
 user_facts_vectorstore = Chroma(
@@ -307,9 +363,31 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
                 if extracted_facts:
                     result["memory_write"]["facts"] = extracted_facts
 
-        # 继续原有写记忆/持久化逻辑（保持不变）
+        # 继续原有写记忆/持久化逻辑
         memory_instance.add_human_message(original_question)
         memory_instance.add_ai_message(result["answer"])
+
+        # 使用LLM提取事实（新增）
+        conversation_history = memory_instance.get_chat_history_str()
+        llm_extracted_facts = extract_facts_with_llm(
+            original_question, 
+            result["answer"], 
+            conversation_history, 
+            llm
+        )
+        
+        # 合并LLM提取的事实和已有事实
+        if llm_extracted_facts:
+            existing_facts = result["memory_write"].get("facts", [])
+            # 去重合并（使用dict保持顺序）
+            all_facts_dict = {}
+            for fact in existing_facts + llm_extracted_facts:
+                if '=' in fact:
+                    key = fact.split('=', 1)[0].strip()
+                    all_facts_dict[key] = fact  # 后面的覆盖前面的
+            all_facts = list(all_facts_dict.values())
+            result["memory_write"]["facts"] = all_facts
+            logger.info(f"LLM提取的事实: {', '.join(llm_extracted_facts)}")
 
         conversation_summary = f"用户: {original_question}\n助手: {result['answer']}"
         conv_history_db.add_texts(
@@ -319,6 +397,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
 
         raw_facts = result["memory_write"].get("facts", [])
         ttl_rounds = result["memory_write"].get("ttl_rounds", 3)
+        
         if raw_facts:
             ALLOWED_FACT_KEYS = {'用户', '身份', '专业', '学院', '班级', '学号', '工号', '姓名', '年级'}
             normalized_facts = []
@@ -337,11 +416,18 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
                         normalized_facts.append(fact)
 
             if normalized_facts:
+                # 1. 存储到向量库
                 user_facts_db.add_texts(
                     texts=normalized_facts,
                     metadatas=[{"ttl_rounds": ttl_rounds, "added_at_round": len(memory_instance.history.messages) // 2, "user_id": memory_instance.user_id} for _ in normalized_facts]
                 )
-                logger.info(f"更新记忆 (TTL={ttl_rounds}轮): {', '.join(normalized_facts)}")
+                logger.info(f"更新向量库记忆 (TTL={ttl_rounds}轮): {', '.join(normalized_facts)}")
+                
+                # 2. 同步到 SchoolQAMemory 对象（关键修复）
+                # 对于稳定事实（姓名、身份等），使用更长的TTL
+                stable_fact_ttl = 999  # 稳定事实永久保存
+                memory_instance.update_facts(normalized_facts, ttl_rounds=stable_fact_ttl)
+                logger.info(f"更新长期记忆: {', '.join(normalized_facts)}")
 
         return result
 

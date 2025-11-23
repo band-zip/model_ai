@@ -14,7 +14,7 @@ def get_file_lock(user_id: str):
     return _FILE_LOCKS[user_id]
 
 class SchoolQAMemory:
-    STABLE_FACT_KEYS = {"用户", "学号", "姓名", "专业", "年级", "学院", "班级", "联系电话"}
+    STABLE_FACT_KEYS = {"用户", "学号", "姓名", "专业", "年级", "学院", "班级", "联系电话", "身份", "工号"}
     TEMPORARY_FACT_KEYS = {"当前咨询", "最近问题", "关注点"}
 
     def __init__(self, user_id="default", max_messages=6, long_term_dir=None):
