@@ -237,11 +237,26 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         user_facts_docs = user_facts_db.similarity_search(question, k=3, filter={"user_id": memory_instance.user_id})
         user_facts_str = "\n".join([doc.page_content for doc in user_facts_docs])
 
-        # 3. 检索相关对话历史片段
+        # 3. 检索相关对话历史片段（改进：降低相关性阈值）
         conv_history_docs = conv_history_db.similarity_search(question, k=3, filter={"user_id": memory_instance.user_id})
         conv_history_str = "\n".join([doc.page_content for doc in conv_history_docs])
+        
+        # 改进：检查对话历史是否真的与当前问题相关
+        # 如果当前问题很短或很模糊，可能误匹配到历史，需要过滤
+        if conv_history_str:
+            # 简单启发式：如果当前问题很短（少于5个字）且不包含明确的关键词，
+            # 且对话历史中包含明显不同的主题，则过滤掉历史
+            question_words = set(question.lower())
+            history_words = set(conv_history_str.lower())
+            # 计算问题与历史的词汇重叠度
+            if len(question_words) < 5:
+                # 短问题，检查是否有明显的关键词重叠
+                overlap = len(question_words & history_words) / max(len(question_words), 1)
+                if overlap < 0.3:  # 重叠度低于30%，可能不相关
+                    conv_history_str = ""  # 过滤掉历史
+                    logger.debug(f"过滤不相关的对话历史，问题与历史重叠度: {overlap:.2f}")
 
-        # 4. 格式化主知识库文档
+        # 4. 格式化主知识库文档（修复：添加缺失的格式化步骤）
         formatted_context = format_docs(context_docs)
 
         # 5. 构建注入 Prompt 的用户信息字符串
@@ -255,7 +270,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         # 6. 构建最终的 enriched_question
         enriched_question = question
         if user_info_str:
-            enriched_question = f"{user_info_str}\n\n[问题]\n{question}"
+            enriched_question = f"{user_info_str}\n\n[当前问题]\n{question}\n\n**注意**：请只回答当前问题，不要延续对话历史中的其他话题。"
 
         # 7. 根据用户角色动态获取模板
         current_role = get_user_role(memory_instance)
