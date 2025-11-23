@@ -55,6 +55,9 @@ def set_seed(seed=42):
 
 set_seed(42)  # 固定随机种子
 
+# 常量定义
+ALLOWED_FACT_KEYS = {'用户', '身份', '专业', '学院', '班级', '学号', '工号', '姓名', '年级'}
+
 def extract_facts_with_llm(question: str, answer: str, conversation_history: str, llm_instance) -> List[str]:
     """使用LLM从对话中提取用户事实（姓名、身份等）"""
     fact_extraction_prompt = f"""你是一个信息提取助手。请从以下对话中提取用户的个人信息。
@@ -99,7 +102,6 @@ def extract_facts_with_llm(question: str, answer: str, conversation_history: str
             return []
         
         facts = []
-        ALLOWED_FACT_KEYS = {'用户', '身份', '专业', '学院', '班级', '学号', '工号', '姓名', '年级'}
         
         for line in text.split('\n'):
             line = line.strip()
@@ -130,7 +132,7 @@ def get_user_role(memory) -> str:
     for fact in facts_list:
         if fact.startswith("身份=") or fact.startswith("身份:"):
             identity = fact.split("=", 1)[1].strip() if "=" in fact else fact.split(":", 1)[1].strip()
-            identity = identity
+            # 修复：删除无意义的 identity = identity
             if "admin" in identity or "管理" in identity or "行政" in identity:
                 return "admin"
             elif "教师" in identity or "老师" in identity:
@@ -168,7 +170,6 @@ vectorstore = Chroma(
     embedding_function=embedding,
     collection_name="kb_guide"
 )
-retriever = vectorstore.as_retriever()
 
 # 4. 初始化 LLM
 llm = OllamaLLM(model="qwen2.5vl:7b", temperature=0)
@@ -244,13 +245,12 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         # 改进：检查对话历史是否真的与当前问题相关
         # 如果当前问题很短或很模糊，可能误匹配到历史，需要过滤
         if conv_history_str:
-            # 简单启发式：如果当前问题很短（少于5个字）且不包含明确的关键词，
-            # 且对话历史中包含明显不同的主题，则过滤掉历史
-            question_words = set(question.lower())
-            history_words = set(conv_history_str.lower())
+            # 修复：使用分词而不是字符集合
+            import re as re_module
+            question_words = set(re_module.findall(r'\w+', question.lower()))
+            history_words = set(re_module.findall(r'\w+', conv_history_str.lower()))
             # 计算问题与历史的词汇重叠度
-            if len(question_words) < 5:
-                # 短问题，检查是否有明显的关键词重叠
+            if len(question_words) > 0:
                 overlap = len(question_words & history_words) / max(len(question_words), 1)
                 if overlap < 0.3:  # 重叠度低于30%，可能不相关
                     conv_history_str = ""  # 过滤掉历史
@@ -372,7 +372,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
                         key, value = pair.split('=', 1)
                         key = key.strip()
                         value = value.strip()
-                        ALLOWED_FACT_KEYS = {'用户', '身份', '专业', '学院', '班级', '学号', '工号', '姓名', '年级'}
+                        # 修复：使用全局常量
                         if key in ALLOWED_FACT_KEYS:
                             extracted_facts.append(f"{key}={value}")
                 if extracted_facts:
@@ -414,7 +414,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         ttl_rounds = result["memory_write"].get("ttl_rounds", 3)
         
         if raw_facts:
-            ALLOWED_FACT_KEYS = {'用户', '身份', '专业', '学院', '班级', '学号', '工号', '姓名', '年级'}
+            # 修复：使用全局常量
             normalized_facts = []
             for fact in raw_facts:
                 fact = fact.strip()
