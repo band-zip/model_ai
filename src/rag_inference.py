@@ -59,7 +59,7 @@ set_seed(42)  # 固定随机种子
 ALLOWED_FACT_KEYS = {'用户', '身份', '专业', '学院', '班级', '学号', '工号', '姓名', '年级'}
 
 def extract_facts_with_llm(question: str, answer: str, conversation_history: str, llm_instance) -> List[str]:
-    """使用LLM从对话中提取用户事实（姓名、身份等）"""
+    # 使用LLM从对话中提取用户事实（姓名、身份等）
     fact_extraction_prompt = f"""你是一个信息提取助手。请从以下对话中提取用户的个人信息。
 
     对话历史：
@@ -76,18 +76,20 @@ def extract_facts_with_llm(question: str, answer: str, conversation_history: str
     **重要规则：**
     1. 只提取用户**明确说明**的信息，不要猜测或推断
     2. 如果用户说"我叫XXX"，提取"姓名=XXX"
-    3. 如果用户说"我是学生/教师/管理员"，提取对应的身份（身份=学生/身份=教师/身份=管理员）
+    3. 如果用户说"我是学生/教师/行政"，提取对应的身份（身份=学生/身份=教师/身份=行政）
     4. 如果信息不明确或不确定，不要提取
     5. 输出格式：每行一个事实，格式为"键=值"，例如：
     姓名=张三
     身份=学生
 
     如果没有可提取的信息，只输出"无"。
+    **关键：只提取当前用户（对话发起者）声明的信息，忽略对其他人的描述**
 
     提取的事实："""
 
     try:
         response = llm_instance.invoke(fact_extraction_prompt)
+        # 是否有 content 属性，如果有则取 content，如果没有则取 text 或者 result
         if hasattr(response, 'content'):
             text = response.content
         elif isinstance(response, dict):
@@ -122,32 +124,90 @@ def extract_facts_with_llm(question: str, answer: str, conversation_history: str
         return []
 
 def get_user_role(memory) -> str:
+    """获取验证通过的用户角色，与验证逻辑保持一致"""
     facts_str = memory.get_facts_str().strip()
     if not facts_str:
-        return "anonymous"
+        logger.debug("无用户事实，使用默认角色：student")
+        return "student"
     
     facts_list = [line.strip() for line in facts_str.split('\n') if line.strip()]
     
-    # 优先检查明确的"身份"字段
+    # 1. 优先检查明确的"身份"字段
     for fact in facts_list:
         if fact.startswith("身份=") or fact.startswith("身份:"):
             identity = fact.split("=", 1)[1].strip() if "=" in fact else fact.split(":", 1)[1].strip()
-            # 修复：删除无意义的 identity = identity
-            if "admin" in identity or "管理" in identity or "行政" in identity:
-                return "admin"
+            
+            IDENTITY_MAPPINGS = {
+                # 管理员类
+                "系统管理员": "system_admin",
+                "超级管理员": "system_admin",
+                "root": "system_admin",
+                "管理员": "administrative",
+                "行政": "administrative",
+                "行政人员": "administrative",
+                "管理人员": "administrative",
+                "教务": "administrative",
+                "后勤": "administrative",
+                
+                # 教师类
+                "教师": "teacher",
+                "老师": "teacher",
+                "教授": "teacher",
+                "讲师": "teacher",
+                "导师": "teacher",
+                
+                # 学生类
+                "学生": "student",
+                "学员": "student",
+                "同学": "student"
+            }
+
+            # 尝试精确匹配
+            for raw_id, role in IDENTITY_MAPPINGS.items():
+                if raw_id in identity:
+                    logger.info(f"身份匹配: '{identity}' -> 角色 '{role}'")
+                    return role
+            
+            # 模糊匹配：包含关键词
+            if "管理" in identity and "系统管理" not in identity:
+                logger.info(f"模糊匹配身份: '{identity}' -> 角色 'administrative'")
+                return "administrative"
             elif "教师" in identity or "老师" in identity:
+                logger.info(f"模糊匹配身份: '{identity}' -> 角色 'teacher'")
                 return "teacher"
+            elif "学生" in identity or "学员" in identity:
+                logger.info(f"模糊匹配身份: '{identity}' -> 角色 'student'")
+                return "student"
+            
+            logger.warning(f"未识别的身份: '{identity}'，使用默认角色 student")
     
-    # 检查"用户"字段
+    # 2. 检查"角色"字段作为备选
     for fact in facts_list:
-        if fact.startswith("用户=") or fact.startswith("用户:"):
-            user_type = fact.split("=", 1)[1].strip() if "=" in fact else fact.split(":", 1)[1].strip()
-            user_type = user_type.lower()
-            if "教师" in user_type or "老师" in user_type:
+        if fact.startswith("角色=") or fact.startswith("角色:"):
+            role_val = fact.split("=", 1)[1].strip() if "=" in fact else fact.split(":", 1)[1].strip()
+            if "教师" in role_val or "老师" in role_val:
                 return "teacher"
-            elif "admin" in user_type or "管理" in user_type or "行政" in user_type:
-                return "admin"
-    return "student" # 默认为学生
+            elif "行政" in role_val or "管理" in role_val:
+                return "administrative"
+    
+    # 3. 检查历史消息中的明确声明
+    history_str = str(memory.history.messages[-5:])  # 检查最近5条消息
+    history_lower = history_str.lower()
+    logger.debug(f"检查历史消息: {history_lower[:100]}...")
+    
+    if any(phrase in history_lower for phrase in ["我是教师", "我是老师", "身份是教师", "角色是教师"]):
+        logger.info("从历史消息推断角色: teacher")
+        return "teacher"
+    elif any(phrase in history_lower for phrase in ["我是行政", "我是行政人员", "我是管理人员", "身份是行政"]):
+        logger.info("从历史消息推断角色: administrative")
+        return "administrative"
+    elif "我是学生" in history_lower or "身份是学生" in history_lower:
+        logger.info("从历史消息推断角色: student")
+        return "student"
+    
+    # 4. 默认值
+    logger.info("无明确身份标识，使用默认角色: student")
+    return "student"
 
 # 1. 确保 embedding 模型已下载
 if not model_save_path.exists():
@@ -225,7 +285,10 @@ def format_docs(docs):
     return "\n\n".join(formatted)
 
 def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chroma, conv_history_db: Chroma):
-
+    
+    PROFILE_KEYS = {'身份', '角色'}  # 仅用于用户画像
+    ALLOWED_PROFILES = ['教师', '学生', '行政']  # 有效的用户画像
+    
     def retrieve_and_prepare_inputs(inputs: Dict[str, Any]) -> Dict[str, Any]:
         question = inputs["question"]
         original_question = question
@@ -325,10 +388,9 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
                     return parsed
                 except Exception:
                     pass
-        # 回退：返回原始字符串
-        return text
+        
+        return text # 回退：返回原始字符串
     
-    # --- 修改：链结构 ---
     # 1. 检索并准备输入
     retrieval_and_prepare_step = RunnableLambda(retrieve_and_prepare_inputs)
 
@@ -344,6 +406,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         llm_out = inputs["llm_raw_output"]
         original_question = inputs["original_question"]
         memory_instance = inputs["memory_instance"]
+        current_role = inputs.get("user_role", "student")
 
         result = {
             "id": "",
@@ -359,7 +422,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
             result["entities"] = llm_out.get("entities", []) or []
             result["memory_write"] = llm_out.get("memory_write", {"facts": [], "ttl_rounds": 3}) or {"facts": [], "ttl_rounds": 3}
         else:
-            # 回退：把原始文本作为 answer 并尝试从文本中提取简单 facts（保留原逻辑）
+            # 回退：把原始文本作为 answer 并尝试从文本中提取简单 facts
             result["answer"] = str(llm_out)
 
             facts_match = re.search(r'记忆更新:\s*(.*)', result["answer"])
@@ -372,7 +435,6 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
                         key, value = pair.split('=', 1)
                         key = key.strip()
                         value = value.strip()
-                        # 修复：使用全局常量
                         if key in ALLOWED_FACT_KEYS:
                             extracted_facts.append(f"{key}={value}")
                 if extracted_facts:
@@ -382,7 +444,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         memory_instance.add_human_message(original_question)
         memory_instance.add_ai_message(result["answer"])
 
-        # 使用LLM提取事实（新增）
+        # 使用LLM提取事实
         conversation_history = memory_instance.get_chat_history_str()
         llm_extracted_facts = extract_facts_with_llm(
             original_question, 
@@ -390,10 +452,27 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
             conversation_history, 
             llm
         )
-        
+
         # 合并LLM提取的事实和已有事实
         if llm_extracted_facts:
             existing_facts = result["memory_write"].get("facts", [])
+
+            # 验证并过滤关键事实
+            verified_facts = []
+            for fact in existing_facts + llm_extracted_facts:
+                if '=' in fact:
+                    key = fact.split('=', 1)[0].strip()
+                    # 检查是否是需要验证的关键字段(身份/角色)
+                    if key in PROFILE_KEYS:  # PROFILE_KEYS = {'身份', '角色'}
+                        if verify_critical_fact_change(fact, current_role, original_question):
+                            verified_facts.append(fact)
+                        else:
+                            logger.info(f"过滤未验证的画像变更: {fact}")
+                    else:
+                        verified_facts.append(fact)
+                else:
+                    verified_facts.append(fact)
+
             # 去重合并（使用dict保持顺序）
             all_facts_dict = {}
             for fact in existing_facts + llm_extracted_facts:
@@ -414,7 +493,6 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         ttl_rounds = result["memory_write"].get("ttl_rounds", 3)
         
         if raw_facts:
-            # 修复：使用全局常量
             normalized_facts = []
             for fact in raw_facts:
                 fact = fact.strip()
@@ -427,24 +505,111 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
                     fact = f"{key}={value}"
                 if "=" in fact:
                     key = fact.split("=", 1)[0].strip()
+                    
                     if key in ALLOWED_FACT_KEYS:
-                        normalized_facts.append(fact)
+                        if key in PROFILE_KEYS:
+                            # 再次验证关键字段
+                            if verify_critical_fact_change(fact, current_role, original_question):
+                                normalized_facts.append(fact)
+                            else:
+                                logger.warning(f"规范化阶段过滤画像变更: {fact}")
+                        else:
+                            normalized_facts.append(fact)
 
             if normalized_facts:
+                standardized_facts = []
+                for fact in normalized_facts:
+                    if fact.startswith("身份="):
+                        raw_identity = fact.split("=", 1)[1].strip()
+                        
+                        # 精确映射身份
+                        if any(keyword in raw_identity for keyword in ["系统管理员", "超级管理员", "root"]):
+                            standardized_identity = "系统管理员"
+                        elif any(keyword in raw_identity for keyword in ["管理员", "行政", "教务", "后勤"]):
+                            standardized_identity = "行政"
+                        elif "教师" in raw_identity or "老师" in raw_identity:
+                            standardized_identity = "教师"
+                        elif "学生" in raw_identity:
+                            standardized_identity = "学生"
+                        else:
+                            standardized_identity = raw_identity  # 保留原始值
+                        
+                        standardized_facts.append(f"身份={standardized_identity}")
+                        logger.debug(f"标准化身份: '{raw_identity}' -> '{standardized_identity}'")
+                    else:
+                        standardized_facts.append(fact)
+
                 # 1. 存储到向量库
                 user_facts_db.add_texts(
-                    texts=normalized_facts,
-                    metadatas=[{"ttl_rounds": ttl_rounds, "added_at_round": len(memory_instance.history.messages) // 2, "user_id": memory_instance.user_id} for _ in normalized_facts]
+                    texts=standardized_facts,
+                    metadatas=[{"ttl_rounds": ttl_rounds, "added_at_round": len(memory_instance.history.messages) // 2, 
+                                "user_id": memory_instance.user_id} for _ in standardized_facts]
                 )
-                logger.info(f"更新向量库记忆 (TTL={ttl_rounds}轮): {', '.join(normalized_facts)}")
-                
-                # 2. 同步到 SchoolQAMemory 对象（关键修复）
+                logger.info(f"更新向量库记忆 (TTL={ttl_rounds}轮): {', '.join(standardized_facts)}")
+
+                # 2. 同步到 SchoolQAMemory 对象
                 # 对于稳定事实（姓名、身份等），使用更长的TTL
                 stable_fact_ttl = 999  # 稳定事实永久保存
-                memory_instance.update_facts(normalized_facts, ttl_rounds=stable_fact_ttl)
-                logger.info(f"更新长期记忆: {', '.join(normalized_facts)}")
+                memory_instance.update_facts(standardized_facts, ttl_rounds=stable_fact_ttl)
+                logger.info(f"更新长期记忆: {', '.join(standardized_facts)}")
 
         return result
+    
+    def verify_critical_fact_change(fact: str, current_role: str, original_question: str) -> bool:
+        """验证用户画像字段变更是否合理"""
+        if '=' not in fact:
+            return True
+            
+        key, value_str = fact.split('=', 1)
+        key = key.strip()
+
+        raw_value = value_str.strip()
+        value_lower = raw_value.lower()
+
+        if key not in PROFILE_KEYS:
+            return True
+        
+        # 有效身份映射
+        VALID_MAPPINGS = {
+            '管理员': '行政',
+            '管理人员': '行政',
+            '教务': '行政',
+            '老师': '教师',
+            '教授': '教师',
+            '讲师': '教师',
+            '同学': '学生',
+            '学员': '学生'
+        }
+
+        # 1. 先尝试映射
+        normalized_value = raw_value  # 初始化为原始值
+        for invalid, valid in VALID_MAPPINGS.items():
+            if invalid.lower() in value_lower:  # 使用小写版本比较
+                normalized_value = valid
+                break
+        
+        # 2. 验证是否为有效画像
+        VALID_PROFILES = ['教师', '学生', '行政']
+        is_valid = normalized_value in VALID_PROFILES
+    
+        if not is_valid:
+            logger.warning(f"拒绝无效的用户画像变更: '{raw_value}' -> 映射为 '{normalized_value}' (有效选项: {', '.join(VALID_PROFILES)})")
+            return False
+            
+        # 3. 检查用户是否在问题中明确声明
+        lower_question = original_question.lower()
+        explicit_phrases = [
+            "我是", "我是一名", "我的身份是", "我的角色是",
+            "身份是", "角色是", "属于", "归属于"
+        ]
+        
+        if not any(phrase in lower_question for phrase in explicit_phrases):
+            logger.warning(f"拒绝未明确声明的用户画像变更: {fact}，问题: '{original_question[:30]}...'")
+            return False
+        
+        logger.info(f"接受用户画像变更: '{raw_value}' -> 有效身份 '{normalized_value}'")
+        return True
+      
 
     # 4. 完整链
     full_chain = (
@@ -459,7 +624,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
 if __name__ == "__main__":
     debug_mode = args.debug  # 使用全局 args
     
-    user_id = "11"
+    user_id = "22"
     memory = SchoolQAMemory(user_id=user_id, max_messages=2)
     print("校园问答系统启动")
 
