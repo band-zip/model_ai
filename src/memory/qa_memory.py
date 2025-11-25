@@ -229,5 +229,17 @@ class SchoolQAMemory:
             else:
                 self.history.add_ai_message(msg["content"])
         self.facts = data.get("facts", [])
-        self.fact_metadata = data.get("metadata", {})  # 修复：加载时也加载元数据
+        self.fact_metadata = data.get("metadata", {})  #加载时也加载元数据
         self._trim_history()
+
+    def get_formatted_history(self, max_turns: int = 3) -> str:
+        """获取格式化的对话历史，适合用于提示模板"""
+        messages = self.history.messages[-(max_turns*2):]  # 获取最近的对话轮次
+        formatted = []
+        for i in range(0, len(messages), 2):
+            if i+1 < len(messages):
+                human_msg = messages[i].content.strip()
+                ai_msg = messages[i+1].content.strip()
+                formatted.append(f"用户: {human_msg}\n助手: {ai_msg}")
+        
+        return "\n\n".join(formatted) if formatted else "无历史对话"

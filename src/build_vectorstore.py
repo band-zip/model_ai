@@ -171,6 +171,15 @@ else:
 embedding = ModelScopeEmbeddings(model_id=model_dir)
 
 
+for i, doc in enumerate(documents[:5]): # 打印前5个文档的元数据
+    content_len = len(doc.page_content)
+    start_idx = doc.metadata.get("start_index", "N/A")
+    end_idx = doc.metadata.get("end_index", "N/A")
+    doc_id = doc.metadata.get("doc_id", "unknown")
+    print(f"  [DEBUG_BUILD] Doc[{i}] ID: {doc_id}, Content Len: {content_len}, Metadata Span: [{start_idx}, {end_idx}]")
+    print(f"             Content Preview: {doc.page_content[:100]}...")
+
+
 # 6. 构建并持久化向量库
 print(f"正在创建向量库并保存到: {chroma_path}")
 os.makedirs(chroma_path, exist_ok=True)

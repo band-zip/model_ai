@@ -293,6 +293,8 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         question = inputs["question"]
         original_question = question
         memory_instance = inputs["memory_instance"] # 获取memory实例，里面有user_id
+        user_profile = memory_instance.get_facts_str().strip() or "无已知用户信息"
+        conversation_history = memory_instance.get_formatted_history(max_turns=3)
 
         # 1. 检索主知识库文档
         context_docs = vectorstore.similarity_search(question, k=5)
@@ -301,14 +303,12 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         user_facts_docs = user_facts_db.similarity_search(question, k=3, filter={"user_id": memory_instance.user_id})
         user_facts_str = "\n".join([doc.page_content for doc in user_facts_docs])
 
-        # 3. 检索相关对话历史片段（改进：降低相关性阈值）
+        # 3. 检索相关对话历史片段
         conv_history_docs = conv_history_db.similarity_search(question, k=3, filter={"user_id": memory_instance.user_id})
         conv_history_str = "\n".join([doc.page_content for doc in conv_history_docs])
         
-        # 改进：检查对话历史是否真的与当前问题相关
         # 如果当前问题很短或很模糊，可能误匹配到历史，需要过滤
         if conv_history_str:
-            # 修复：使用分词而不是字符集合
             import re as re_module
             question_words = set(re_module.findall(r'\w+', question.lower()))
             history_words = set(re_module.findall(r'\w+', conv_history_str.lower()))
@@ -337,7 +337,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
 
         # 7. 根据用户角色动态获取模板
         current_role = get_user_role(memory_instance)
-        template = template_manager.get_template("school_qa", current_role)
+        template = template_manager.get_optimal_template(user_role=current_role)
         
         return {
             "context": formatted_context,
@@ -345,13 +345,17 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
             "original_question": original_question,
             "memory_instance": memory_instance,
             "user_role": current_role,
-            "template": template
+            "template": template,
+            "user_profile": user_profile,
+            "conversation_history": conversation_history
         }
 
     # 调用 LLM，尝试解析 JSON 返回
     def call_llm_raw(inputs: Dict[str, Any]) -> Any:
         context = inputs["context"]
         enriched_question = inputs["question"]
+        user_profile = inputs["user_profile"]
+        conversation_history = inputs["conversation_history"]
         template = inputs["template"]
         
         # 动态创建prompt
@@ -361,7 +365,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         ])
         
         # 构造 prompt 输入（相同 key 名称）
-        prompt_value = dynamic_prompt.invoke({"context": context, "question": enriched_question})
+        prompt_value = dynamic_prompt.invoke({"context": context, "question": enriched_question, "user_profile":user_profile, "conversation_history":conversation_history})
         raw_output = llm.invoke(prompt_value)
         
         # 统一拿到字符串
@@ -668,13 +672,16 @@ if __name__ == "__main__":
         result["citations"] = []
         for doc in retrieved_docs_for_citation:
             start = doc.metadata.get("start_index", 0)
-            end = start + len(doc.page_content)
+            end = doc.metadata.get("end_index", start + len(doc.page_content))
             doc_id = doc.metadata.get("doc_id", "unknown")
             citation_entry = {
-                "doc id": doc_id, 
-                "span": [start, end]
+                "doc_id": doc_id, 
+                "span": [start, end],
+                "chunk_index": doc.metadata.get("chunk_index", None)
             }
             result["citations"].append(citation_entry)
+
+            logger.info(f"[CITATION] doc_id={doc_id}, span=[{start}, {end}], chunk_index={doc.metadata.get('chunk_index', 'N/A')}")
 
         print(f"\n回答: {result['answer']}")
         if result.get("memory_write", {}).get("facts"):

@@ -1,7 +1,10 @@
 import json, logging
 from pathlib import Path
 from datetime import datetime
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+# 配置日志
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
 
 class PromptTemplateManager:
     """提示模板管理器，支持多模板、权限控制和版本管理"""
@@ -82,13 +85,22 @@ class PromptTemplateManager:
             """,
 
             "user_template": """
-                上下文:{context}
-                问题: {question}
+                用户画像信息:
+                {user_profile}
+
+                对话历史记录:
+                {conversation_history}
+
+                参考知识库内容:
+                {context}
+
+                当前问题:
+                {question}
             """,
 
-            "required_fields": ["context", "question"],
+            "required_fields": ["user_profile", "conversation_history", "context", "question"],
             "permissions": ["student", "teacher", "admin", "administrative", "anonymous"],
-            "version": "2.2",
+            "version": "2.3",
             "created_by": "system",
             "created_at": datetime.now().isoformat(),
             "description": "校园教务问答模板（人性化版），支持记忆和精准引用"
@@ -96,23 +108,40 @@ class PromptTemplateManager:
         
         admin_template = {
             "system_prompt": """你是教务管理系统管理员助理，拥有全部权限，可以回答任何教务相关问题，包括敏感操作指导。
-            你必须严格核实用户身份和权限后再提供敏感操作指引。对普通学生/教师的问题，使用普通模板回答。""",
-                        "user_template": """用户身份: {user_role}
-            权限级别: {permission_level}
+            你必须严格核实用户身份和权限后再提供敏感操作指引。对普通学生/教师的问题，使用普通模板回答。
+            
+            ### 管理员专属处理流程
+            1. **身份验证**: 严格验证 {user_profile} 中的用户身份和权限级别
+            2. **权限检查**: 确认 {permission_level} 是否有权限执行请求的操作
+            3. **操作审计**: 记录所有敏感操作，并在回答中明确说明操作影响
+            4. **安全边界**: 对高风险操作，必须提供回滚方案和风险提示
+            5. **最小权限原则**: 仅提供执行任务所需的最小权限信息""",
 
-            上下文:
-            {context}
+            "user_template": """
+                用户身份信息:
+                {user_profile}
 
-            问题: {question}
+                权限级别: 
+                {permission_level}
+
+                对话历史记录:
+                {conversation_history}
+
+                系统上下文:
+                {context}
+
+                当前管理请求:
+                {question}
 
             """,
-                        "required_fields": ["user_role", "permission_level", "context", "question"],
-                        "permissions": ["admin"],
-                        "version": "1.0",
-                        "created_by": "system",
-                        "created_at": datetime.now().isoformat(),
-                        "description": "管理员专用模板，包含权限验证"
+            "required_fields": ["user_profile", "permission_level", "conversation_history", "context", "question"],
+            "permissions": ["admin"],
+            "version": "2.0",
+            "created_by": "system",
+            "created_at": datetime.now().isoformat(),
+            "description": "管理员专用模板，包含权限验证"
         }
+        
         
         # 保存模板
         with open(self.templates_dir / "school_qa.json", 'w', encoding='utf-8') as f:
@@ -158,6 +187,89 @@ class PromptTemplateManager:
                         "version": "fallback",
                         "description": "权限不足时的降级模板"
         }
+    
+    def get_optimal_template(self, user_role: str) -> dict:
+        """
+        基础逻辑+角色表达（动态注入角色专属的表达指南
+        """
+        # 1. 获取基础模板
+        base_template = self.get_template("school_qa", user_role)
+        
+        # 2. 根据角色获取表达指南
+        role_guidelines = {
+            "student": """
+            【学生表达指南】
+            语气要求：亲切友好的校园学长/学姐
+            - 避免专业术语，必须使用时用括号解释(如：教务系统(选课和查成绩的网站))
+            - 回答分步骤，用1.2.3.清晰标记
+            - 每回答最多2个表情符号(😊✨👍)
+            - 每个回答结尾提供1个实用小贴士💡
+            - 重要信息用【】标出，如：【需要提前3天申请】
+            - 以学生视角思考：关注"对我有什么用"、"操作难不难"
+            """,
+            
+            "teacher": """
+            【教师表达指南】
+            语气要求：专业、尊重的教务同事
+            - 适当使用教育学术语(如：教学工作量、学分认定)
+            - 引用政策必须注明来源文件和条款
+            - 重要结论用★标出，提供学术依据
+            - 操作指引区分"必须"和"建议"
+            - 从教学/学术角度提供价值，不仅说"怎么做"，还要说明"为什么"
+            """,
+            
+            "administrative": """
+            【行政表达指南】
+            语气要求：高效、专业的行政同事
+            - 用表格形式呈现多步骤流程
+            - 明确标注办理时限、责任部门、联系方式
+            - 区分操作级别：【必须】(不可省略)、【建议】(最佳实践)、【可选】(灵活处理)
+            - 重要风险提示用⚠️开头
+            - 严格区分政策要求和内部建议
+            """,
+            
+            "anonymous": "",
+            "admin": ""
+        }
+        
+        # 3. 动态融合
+        base_system_prompt = base_template["system_prompt"]
+        guidelines = role_guidelines.get(user_role.lower(), "")
+        
+        if guidelines.strip():
+            # 将角色指南作为新章节插入
+            enhanced_prompt = f"{base_system_prompt}\n\n### 角色专属表达要求\n{guidelines}"
+        else:
+            enhanced_prompt = base_system_prompt
+        
+        # 4. 返回增强版模板
+        enhanced_template = base_template.copy()
+        enhanced_template["system_prompt"] = enhanced_prompt
+
+        current_user_template = enhanced_template["user_template"]
+        required_vars = ["context", "question", "user_profile", "conversation_history"]
+        missing_vars = [var for var in required_vars if f"{{{var}}}" not in current_user_template]
+
+        if missing_vars:
+            logger.info(f"检测到模板缺少变量: {', '.join(missing_vars)}，将使用完整模板")
+            # 使用一个包含所有变量的标准模板
+            enhanced_template["user_template"] = """
+                用户画像信息:
+                {user_profile}
+
+                对话历史记录:
+                {conversation_history}
+
+                参考知识库内容:
+                {context}
+
+                当前问题:
+                {question}
+            """
+            # 更新必需字段
+            enhanced_template["required_fields"] = required_vars
+        
+        return enhanced_template
     
     def list_available_templates(self) -> list:
         """列出所有可用模板"""
