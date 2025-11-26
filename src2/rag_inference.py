@@ -319,7 +319,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
                     conv_history_str = ""  # 过滤掉历史
                     logger.debug(f"过滤不相关的对话历史，问题与历史重叠度: {overlap:.2f}")
 
-        # 4. 格式化主知识库文档（修复：添加缺失的格式化步骤）
+        # 4. 格式化主知识库文档
         formatted_context = format_docs(context_docs)
 
         # 5. 构建注入 Prompt 的用户信息字符串
@@ -337,7 +337,8 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
 
         # 7. 根据用户角色动态获取模板
         current_role = get_user_role(memory_instance)
-        template = template_manager.get_optimal_template(user_role=current_role)
+        # template = template_manager.get_optimal_template(user_role=current_role)
+        template = template_manager.get_template("gov_data_calc", user_role=current_role)
         
         return {
             "context": formatted_context,
@@ -377,7 +378,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         else:
             text = str(raw_output)
         
-        text = text.strip()  # 修复：移到return之前
+        text = text.strip()
         
         # 尝试解析 JSON
         try:
@@ -419,7 +420,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
             "memory_write": {"facts": [], "ttl_rounds": 3},
         }
 
-        # 如果 llm_out 是 dict（已解析），按 schema 取值
+        # 如果 llm_out 是 dict按 schema 取值
         if isinstance(llm_out, dict):
             result["id"] = llm_out.get("id", "")
             result["answer"] = llm_out.get("answer", "") or ""
