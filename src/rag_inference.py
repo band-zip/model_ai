@@ -3,9 +3,8 @@ from langchain_community.embeddings import ModelScopeEmbeddings
 from langchain_ollama import OllamaLLM
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableLambda
-from modelscope.hub.snapshot_download import snapshot_download
 from pathlib import Path
-import json, os, random, numpy as np, torch, sys, argparse, re, logging
+import json, os, random, numpy as np, torch, sys, argparse, re, logging, threading
 from memory.qa_memory import SchoolQAMemory
 from typing import Dict, Any, List
 from langchain_core.runnables import RunnableParallel
@@ -13,14 +12,19 @@ from langchain_core.runnables import RunnableParallel
 parser = argparse.ArgumentParser(description='校园问答系统')
 parser.add_argument('--root-dir', type=str, help='项目根目录路径')
 parser.add_argument('--debug', action='store_true', help='启用调试模式')
-args = parser.parse_args()
-# 配置路径
-if args.root_dir:
-    project_root = Path(args.root_dir).resolve()
-    
+parser.add_argument('--user-id', type=str, default=os.getenv('QA_USER_ID', 'cli-user'), help='用户/会话 ID')
+parser.add_argument('--output', type=str, default=None, help='问答结果 JSON 输出路径（默认 outputs/qa_results.json）')
+
+# 作为模块被服务端导入时不解析进程参数，避免与 uvicorn 参数冲突
+if __name__ == "__main__":
+    args = parser.parse_args()
+    if args.root_dir:
+        project_root = Path(args.root_dir).resolve()
+    else:
+        project_root = Path(__file__).resolve().parent.parent
 else:
-    current_script_path = Path(__file__).resolve()
-    project_root = current_script_path.parent.parent
+    args = None
+    project_root = Path(__file__).resolve().parent.parent
 
 sys.path.append(str(project_root))
 
@@ -33,7 +37,8 @@ template_dir = base_dir / "configs" / "prompt_templates"
 for dir_path in [embeddings_cache, chroma_path, output_path, template_dir]:
     dir_path.mkdir(parents=True, exist_ok=True)
 
-# 初始化模板管理器
+# 统一配置（模型名、Ollama 地址、集合名等）
+from configs import system_config
 from configs.prompt_templates import PromptTemplateManager
 template_manager = PromptTemplateManager(template_dir) # 模板管理
 
@@ -42,8 +47,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(level
 logger = logging.getLogger(__name__)
 
 # 模型配置
-chinese_model_id = "damo/nlp_gte_sentence-embedding_chinese-base"
-model_save_path = embeddings_cache / "damo" / "nlp_gte_sentence-embedding_chinese-base"
+chinese_model_id = system_config.EMBEDDING_MODEL_ID
 
 def set_seed(seed=42):
     random.seed(seed)
@@ -209,54 +213,106 @@ def get_user_role(memory) -> str:
     logger.info("无明确身份标识，使用默认角色: student")
     return "student"
 
-# 1. 确保 embedding 模型已下载
-if not model_save_path.exists():
-    print("正在下载中文 embedding 模型...")
-    snapshot_download(
-        chinese_model_id,
-        revision="v1.0.0",
-        cache_dir=str(embeddings_cache)
-    )
+class RuntimeComponents:
+    """RAG 运行时组件容器（主向量库、记忆向量库、LLM）。"""
 
-embedding = ModelScopeEmbeddings(model_id=str(model_save_path))
+    def __init__(self, vectorstore: Chroma, user_facts_db: Chroma, conv_history_db: Chroma, llm: OllamaLLM):
+        self.vectorstore = vectorstore
+        self.user_facts_db = user_facts_db
+        self.conv_history_db = conv_history_db
+        self.llm = llm
 
-# 3. 加载已存在的向量库
-print("正在加载向量库...")
-if not (chroma_path / "chroma.sqlite3").exists():
-    raise FileNotFoundError(f"向量库不存在！请先运行: python src/build_vectorstore.py")
 
-vectorstore = Chroma(
-    persist_directory=str(chroma_path),
-    embedding_function=embedding,
-    collection_name="kb_guide"
-)
+_runtime: "RuntimeComponents | None" = None
+_runtime_lock = threading.Lock()
 
-# 4. 初始化 LLM
-llm = OllamaLLM(model="qwen2.5vl:7b", temperature=0)
 
-# 专门用于存储用户事实
-user_facts_vectorstore = Chroma(
-    collection_name="user_facts",
-    embedding_function=embedding,
-    persist_directory=str(chroma_path)
-)
+def get_runtime() -> RuntimeComponents:
+    """延迟加载 embedding、向量库和 LLM；CLI 与 FastAPI 共用。"""
+    global _runtime
+    if _runtime is not None:
+        return _runtime
+    with _runtime_lock:
+        if _runtime is not None:
+            return _runtime
 
-# 专门用于存储对话历史片段
-conversation_history_vectorstore = Chroma(
-    collection_name="conversation_history",
-    embedding_function=embedding,
-    persist_directory=str(chroma_path)
-)
+        # 1. 确保 embedding 模型已下载（兼容新旧 ModelScope 缓存布局）
+        model_dir = system_config.ensure_embedding_model_dir(embeddings_cache)
+        embedding = ModelScopeEmbeddings(model_id=str(model_dir))
 
-# 6. 构建 RAG 链
-def format_docs(docs):
-    seen_doc_ids = set()
+        # 2. 加载已存在的向量库
+        print("正在加载向量库...")
+        if not (chroma_path / "chroma.sqlite3").exists():
+            raise FileNotFoundError("向量库不存在！请先运行: python src/build_vectorstore.py")
+
+        vectorstore = Chroma(
+            persist_directory=str(chroma_path),
+            embedding_function=embedding,
+            collection_name=system_config.KB_COLLECTION,
+        )
+        user_facts_db = Chroma(
+            collection_name=system_config.USER_FACTS_COLLECTION,
+            embedding_function=embedding,
+            persist_directory=str(chroma_path),
+        )
+        conv_history_db = Chroma(
+            collection_name=system_config.CONVERSATION_COLLECTION,
+            embedding_function=embedding,
+            persist_directory=str(chroma_path),
+        )
+
+        # 3. 初始化 LLM（统一读取配置，默认 qwen2.5:7b）
+        llm = OllamaLLM(
+            model=system_config.OLLAMA_MODEL,
+            base_url=system_config.OLLAMA_BASE_URL,
+            temperature=system_config.LLM_TEMPERATURE,
+        )
+        _runtime = RuntimeComponents(vectorstore, user_facts_db, conv_history_db, llm)
+        logger.info(
+            "RAG 运行时已初始化: embedding=%s, llm=%s (%s)",
+            chinese_model_id, system_config.OLLAMA_MODEL, system_config.OLLAMA_BASE_URL,
+        )
+        return _runtime
+
+
+def is_runtime_ready() -> bool:
+    """运行时是否已成功加载（供健康检查使用）。"""
+    return _runtime is not None
+
+
+def _doc_key(doc):
+    """同一文档的多个切块都要保留，按 (doc_id, chunk_index/start_index) 去重。"""
+    doc_id = doc.metadata.get("doc_id", "unknown")
+    chunk_pos = doc.metadata.get("chunk_index")
+    if chunk_pos is None:
+        chunk_pos = doc.metadata.get("start_index", doc.page_content[:32])
+    return (doc_id, chunk_pos)
+
+def dedupe_docs(docs):
+    seen_keys = set()
     unique_docs = []
     for doc in docs:
-        doc_id = doc.metadata.get("doc_id", "unknown")
-        if doc_id not in seen_doc_ids:
-            seen_doc_ids.add(doc_id)
+        key = _doc_key(doc)
+        if key not in seen_keys:
+            seen_keys.add(key)
             unique_docs.append(doc)
+    return unique_docs
+
+def build_citations(docs):
+    """复用本次实际喂给 LLM 的检索结果生成引用，不再二次检索。"""
+    citations = []
+    for doc in docs:
+        start = doc.metadata.get("start_index", 0)
+        end = doc.metadata.get("end_index", start + len(doc.page_content))
+        citations.append({
+            "doc_id": doc.metadata.get("doc_id", "unknown"),
+            "span": [start, end],
+            "chunk_index": doc.metadata.get("chunk_index", None),
+        })
+    return citations
+
+def format_docs(docs):
+    unique_docs = dedupe_docs(docs)
     
     formatted = []
     for doc in unique_docs:
@@ -264,7 +320,7 @@ def format_docs(docs):
         title = doc.metadata.get("title", "")
         doc_id = doc.metadata.get("doc_id", "unknown")
         start = doc.metadata.get("start_index", 0)
-        end = start + len(content)
+        end = doc.metadata.get("end_index", start + len(doc.page_content))
 
         # 关键词判断文档类型
         if "流程" in title or "步骤" in title or "方法" in title or "如何" in content[:60]:
@@ -284,8 +340,8 @@ def format_docs(docs):
         formatted.append(block)
     return "\n\n".join(formatted)
 
-def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chroma, conv_history_db: Chroma):
-    
+def create_memory_augmented_rag_chain(user_facts_db: Chroma, conv_history_db: Chroma):
+    runtime = get_runtime()
     PROFILE_KEYS = {'身份', '角色'}  # 仅用于用户画像
     ALLOWED_PROFILES = ['教师', '学生', '行政']  # 有效的用户画像
     
@@ -297,7 +353,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         conversation_history = memory_instance.get_formatted_history(max_turns=3)
 
         # 1. 检索主知识库文档
-        context_docs = vectorstore.similarity_search(question, k=5)
+        context_docs = runtime.vectorstore.similarity_search(question, k=5)
 
         # 2. 检索相关用户事实
         user_facts_docs = user_facts_db.similarity_search(question, k=3, filter={"user_id": memory_instance.user_id})
@@ -347,7 +403,8 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
             "user_role": current_role,
             "template": template,
             "user_profile": user_profile,
-            "conversation_history": conversation_history
+            "conversation_history": conversation_history,
+            "retrieved_docs": context_docs
         }
 
     # 调用 LLM，尝试解析 JSON 返回
@@ -366,7 +423,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         
         # 构造 prompt 输入（相同 key 名称）
         prompt_value = dynamic_prompt.invoke({"context": context, "question": enriched_question, "user_profile":user_profile, "conversation_history":conversation_history})
-        raw_output = llm.invoke(prompt_value)
+        raw_output = runtime.llm.invoke(prompt_value)
         
         # 统一拿到字符串
         if hasattr(raw_output, 'content'):
@@ -402,7 +459,9 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
     llm_and_passthrough = RunnableParallel({
         "llm_raw_output": call_llm_raw, # 获取原始字符串输出
         "original_question": lambda x: x["original_question"],
-        "memory_instance": lambda x: x["memory_instance"]
+        "memory_instance": lambda x: x["memory_instance"],
+        "user_role": lambda x: x["user_role"],
+        "retrieved_docs": lambda x: x["retrieved_docs"]
     })
 
     # 3. 更新记忆 (不再解析 JSON，直接处理原始字符串作为 answer)
@@ -411,6 +470,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
         original_question = inputs["original_question"]
         memory_instance = inputs["memory_instance"]
         current_role = inputs.get("user_role", "student")
+        retrieved_docs = inputs.get("retrieved_docs", [])
 
         result = {
             "id": "",
@@ -454,7 +514,7 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
             original_question, 
             result["answer"], 
             conversation_history, 
-            llm
+            runtime.llm
         )
 
         # 合并LLM提取的事实和已有事实
@@ -557,8 +617,9 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
                 memory_instance.update_facts(standardized_facts, ttl_rounds=stable_fact_ttl)
                 logger.info(f"更新长期记忆: {', '.join(standardized_facts)}")
 
+        result["citations"] = build_citations(retrieved_docs)
         return result
-    
+
     def verify_critical_fact_change(fact: str, current_role: str, original_question: str) -> bool:
         """验证用户画像字段变更是否合理"""
         if '=' not in fact:
@@ -625,14 +686,40 @@ def create_memory_augmented_rag_chain(memory: SchoolQAMemory, user_facts_db: Chr
     return full_chain
 
 
-if __name__ == "__main__":
-    debug_mode = args.debug  # 使用全局 args
-    
-    user_id = "22"
-    memory = SchoolQAMemory(user_id=user_id, max_messages=2)
+_default_chain = None
+_default_chain_lock = threading.Lock()
+
+
+def get_rag_chain():
+    """返回进程内共享的 RAG 链（memory 在每次调用时传入，支持多会话）。"""
+    global _default_chain
+    if _default_chain is not None:
+        return _default_chain
+    with _default_chain_lock:
+        if _default_chain is None:
+            runtime = get_runtime()
+            _default_chain = create_memory_augmented_rag_chain(
+                runtime.user_facts_db, runtime.conv_history_db
+            )
+        return _default_chain
+
+
+def answer_question(question: str, memory: SchoolQAMemory) -> Dict[str, Any]:
+    """执行一次问答，返回含 answer / memory_write / citations 的结果字典。"""
+    chain = get_rag_chain()
+    return chain.invoke({"question": question, "memory_instance": memory})
+
+
+def main():
+    debug_mode = args.debug
+    user_id = args.user_id
+    memory = SchoolQAMemory(user_id=user_id, max_messages=6)  # 3 轮 × 2 条，与 get_formatted_history(max_turns=3) 一致
     print("校园问答系统启动")
 
-    rag_chain_with_memory = create_memory_augmented_rag_chain(memory, user_facts_vectorstore, conversation_history_vectorstore)
+    runtime = get_runtime()
+    rag_chain_with_memory = create_memory_augmented_rag_chain(
+        runtime.user_facts_db, runtime.conv_history_db
+    )
 
     question_id_counter = 1
     total_result = {}
@@ -644,11 +731,11 @@ if __name__ == "__main__":
 
         # --- 调试输出（条件化） ---
         if debug_mode:
-            current_facts_docs = user_facts_vectorstore.similarity_search(user_input, k=5, filter={"user_id": user_id})
+            current_facts_docs = runtime.user_facts_db.similarity_search(user_input, k=5, filter={"user_id": user_id})
             current_facts_str = "\n".join([doc.page_content for doc in current_facts_docs])
             print(f"[DEBUG] 检索到的相关用户事实:\n{current_facts_str or '无'}")
 
-            current_conv_docs = conversation_history_vectorstore.similarity_search(user_input, k=5, filter={"user_id": user_id})
+            current_conv_docs = runtime.conv_history_db.similarity_search(user_input, k=5, filter={"user_id": user_id})
             current_conv_str = "\n".join([doc.page_content for doc in current_conv_docs])
             print(f"[DEBUG] 检索到的相关对话历史:\n{current_conv_str or '无'}")
 
@@ -663,25 +750,14 @@ if __name__ == "__main__":
             result = {
                 "id": f"q{question_id_counter:03d}",
                 "answer": "抱歉，我暂时无法回答这个问题。",
-                "entities":[{"text":"","type":"FIELD"}],
-                "memory_write": {"facts": [], "ttl_rounds": 1}
+                "entities": [],
+                "memory_write": {"facts": [], "ttl_rounds": 1},
+                "citations": []
             }
 
-        # 处理 citations
-        retrieved_docs_for_citation = vectorstore.similarity_search(user_input, k=3)
-        result["citations"] = []
-        for doc in retrieved_docs_for_citation:
-            start = doc.metadata.get("start_index", 0)
-            end = doc.metadata.get("end_index", start + len(doc.page_content))
-            doc_id = doc.metadata.get("doc_id", "unknown")
-            citation_entry = {
-                "doc_id": doc_id, 
-                "span": [start, end],
-                "chunk_index": doc.metadata.get("chunk_index", None)
-            }
-            result["citations"].append(citation_entry)
-
-            logger.info(f"[CITATION] doc_id={doc_id}, span=[{start}, {end}], chunk_index={doc.metadata.get('chunk_index', 'N/A')}")
+        # citations 已复用本次实际检索结果，不再二次检索
+        for citation in result.get("citations", []):
+            logger.info(f"[CITATION] doc_id={citation['doc_id']}, span={citation['span']}, chunk_index={citation.get('chunk_index', 'N/A')}")
 
         print(f"\n回答: {result['answer']}")
         if result.get("memory_write", {}).get("facts"):
@@ -692,11 +768,16 @@ if __name__ == "__main__":
         question_id_counter += 1
 
     output_path.mkdir(parents=True, exist_ok=True)
-    output_file = output_path / "submission_task1.json"
+    output_file = Path(args.output).resolve() if args.output else output_path / "qa_results.json"
+    output_file.parent.mkdir(parents=True, exist_ok=True)
     with open(output_file, "w", encoding="utf-8") as f:
         json.dump(total_result, f, ensure_ascii=False, indent=2)
     logger.info(f"结果已保存到: {output_file}")
     print(f"\n共处理 {len(total_result)} 个问题，结果已保存")
+
+
+if __name__ == "__main__":
+    main()
 
 
    

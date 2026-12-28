@@ -13,9 +13,14 @@ from chromadb.config import Settings
 current_script_path = Path(__file__).resolve()
 # 尝试向上两级找到 base_dir
 base_dir = current_script_path.parent.parent
-chroma_path = base_dir / "models" / "chroma_db"
-embeddings_cache = base_dir / "models" / "embeddings"
-model_local_path = embeddings_cache / "damo" / "nlp_gte_sentence-embedding_chinese-base"
+sys.path.append(str(base_dir))
+from configs import system_config
+
+chroma_path = system_config.CHROMA_PATH
+embeddings_cache = system_config.EMBEDDINGS_CACHE
+model_local_path = system_config.resolve_embedding_model_dir(embeddings_cache) or (
+    embeddings_cache / system_config.EMBEDDING_MODEL_DIRNAME
+)
 
 print(f"--- 配置路径 ---")
 print(f"基础目录: {base_dir}")

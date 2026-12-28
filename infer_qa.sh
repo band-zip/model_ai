@@ -18,4 +18,4 @@ mkdir -p "$ROOT_DIR/outputs"
 
 python "$ROOT_DIR/src/rag_inference.py" --root-dir "$ROOT_DIR"
 
-echo "结果已写入: $ROOT_DIR/outputs/submission_task1.json"
+echo "结果已写入: $ROOT_DIR/outputs/qa_results.json"

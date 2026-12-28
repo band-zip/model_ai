@@ -2,7 +2,6 @@ from langchain_community.document_loaders import TextLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter # 导入切分器
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
-from modelscope.hub.snapshot_download import snapshot_download
 from pathlib import Path
 from langchain_community.embeddings import ModelScopeEmbeddings
 import os, random, numpy as np, torch, json, sys, argparse
@@ -31,10 +30,12 @@ else:
 
 sys.path.append(str(project_root))
 
+from configs import system_config
+
 base_dir = project_root
-data_dir = base_dir / "data" / "basedata"
-embeddings_cache = base_dir / "models" / "embeddings"
-chroma_path = base_dir / "models" / "chroma_db"
+data_dir = system_config.DATA_DIR
+embeddings_cache = system_config.EMBEDDINGS_CACHE
+chroma_path = system_config.CHROMA_PATH
 
 # 1. 加载文档
 print("正在加载原始文档...")
@@ -152,20 +153,10 @@ for doc in documents:
 documents = final_documents
 print(f"最终处理后的文档数量: {len(documents)}")
 
-# 5. 下载 embedding 模型
+# 5. 下载 embedding 模型（兼容新旧 ModelScope 缓存布局）
 os.makedirs(embeddings_cache, exist_ok=True)
 print("检查并下载 embedding 模型...")
-model_id = "damo/nlp_gte_sentence-embedding_chinese-base"
-model_local_path = embeddings_cache / "damo" / "nlp_gte_sentence-embedding_chinese-base"
-
-if not model_local_path.exists():
-    model_dir = snapshot_download(
-        model_id,
-        revision="v1.0.0",
-        cache_dir=str(embeddings_cache)
-    )
-else:
-    model_dir = str(model_local_path)
+model_dir = str(system_config.ensure_embedding_model_dir(embeddings_cache))
 
 # 初始化
 embedding = ModelScopeEmbeddings(model_id=model_dir)
@@ -188,7 +179,7 @@ vectorstore = Chroma.from_documents(
     documents=documents,
     embedding=embedding,
     persist_directory=str(chroma_path),
-    collection_name="kb_guide"  # 集合名
+    collection_name=system_config.KB_COLLECTION  # 集合名
 )
 
 print("向量库构建完成！")

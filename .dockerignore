@@ -2,7 +2,9 @@
 **/models/
 **/outputs/
 **/venv/
+**/.venv/
 **/__pycache__/
+**/data/
 
 # 忽略特定文件
 .env
